@@ -94,6 +94,11 @@ def report_to_dict(report: ReportData) -> dict[str, Any]:
                 "raw_hash": s.raw_hash,
                 "byte_size": s.byte_size,
                 "redaction_count": s.redaction_count,
+                "reliability": (
+                    report.source_reliability[s.id].as_dict()
+                    if s.id in report.source_reliability
+                    else None
+                ),
                 "fetched_at": _iso(s.fetched_at),
             }
             for s in report.sources
@@ -118,6 +123,33 @@ def report_to_dict(report: ReportData) -> dict[str, Any]:
             }
             for f in report.findings
         ],
+        "identity": {
+            "links": [
+                {
+                    "id": link.id,
+                    "session_id": link.session_id,
+                    "left_source_id": link.left_source_id,
+                    "right_source_id": link.right_source_id,
+                    "score": link.score,
+                    "level": link.level,
+                    "signals": link.signals,
+                    "status": link.status,
+                    "reason": link.reason,
+                    "created_at": _iso(link.created_at),
+                    "reviewed_at": _iso(link.reviewed_at),
+                }
+                for link in report.identity_links
+            ],
+            "clusters": [
+                {"member_source_ids": list(cluster.member_source_ids)}
+                for cluster in report.identity_clusters
+            ],
+        },
+        "verification": {
+            "contradictions": [
+                contradiction.as_dict() for contradiction in report.contradictions
+            ],
+        },
     }
 
 

@@ -126,3 +126,9 @@ class LeadStatus(StrEnum):
     NEW = "new"
     USED = "used"
     DISMISSED = "dismissed"
+
+
+class IdentityLinkStatus(StrEnum):
+    PROPOSED = "proposed"
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"

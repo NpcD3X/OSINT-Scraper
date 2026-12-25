@@ -20,6 +20,7 @@ from osint_scraper.content.fetcher import FetchBlocked, FetchFailed, FetchUnsupp
 from osint_scraper.costs import compute_call_cost, pricing_configured
 from osint_scraper.domain.enums import (
     FindingCategory,
+    IdentityLinkStatus,
     ProviderKind,
     QueryStatus,
     SensitiveScope,
@@ -38,6 +39,8 @@ from osint_scraper.extraction.claims import (
     claim_sensitivity,
     claim_summary_text,
 )
+from osint_scraper.extraction.deterministic import DeterministicClaimExtractor
+from osint_scraper.identity.resolution import propose_identity_links
 from osint_scraper.privacy.policy import (
     POLICY_PROFILE,
     may_send_text_to_external_llm,
@@ -65,12 +68,14 @@ from osint_scraper.storage.blobs import BlobStore
 from osint_scraper.storage.models import (
     ConsentRow,
     FindingRow,
+    IdentityLinkRow,
     ProviderCallRow,
     QueryRow,
     SessionRow,
     SourceRow,
 )
 from osint_scraper.storage.repository import Storage
+from osint_scraper.verification.assessment import assess_claim_statuses
 
 logger = logging.getLogger("osint_scraper.engine")
 
@@ -104,6 +109,10 @@ class RunSummary:
     cost_unknown_calls: int = 0
     cost_limit_reached: bool = False
     cost_warnings: tuple[str, ...] = ()
+    identity_links_proposed: int = 0
+    single_source_claims: int = 0
+    corroborated_claims: int = 0
+    conflicting_claims: int = 0
     hit_limit: bool = False
     error: str | None = None
 
@@ -134,6 +143,9 @@ class ResearchRunner:
         self._sleep: SleepFn = sleep if sleep is not None else asyncio.sleep
         self._rng: RandomFn = rng if rng is not None else random.random
         self._breakers: dict[str, CircuitBreaker] = {}
+        self._deterministic_extractor = DeterministicClaimExtractor(
+            max_claims=config.llm.max_claims_per_page
+        )
         self._claim_extractor: LLMClaimExtractor | None = None
         if llm_provider is not None:
             self._claim_extractor = LLMClaimExtractor(
@@ -386,8 +398,30 @@ class ResearchRunner:
             self._store_claim_finding(session_id, source_id, claim)
             stats["claims_extracted"] += 1
 
+    def _extract_deterministic_claims(
+        self,
+        *,
+        session_id: str,
+        source_id: str,
+        stored_text: str,
+        target: Target,
+        stats: dict[str, int],
+    ) -> None:
+        result = self._deterministic_extractor.extract(stored_text, target)
+        stats["claims_rejected"] += result.rejected_count
+        for claim in result.claims:
+            self._store_claim_finding(
+                session_id, source_id, claim, extraction_method="deterministic"
+            )
+            stats["claims_extracted"] += 1
+
     def _store_claim_finding(
-        self, session_id: str, source_id: str, claim: VerifiedClaim
+        self,
+        session_id: str,
+        source_id: str,
+        claim: VerifiedClaim,
+        *,
+        extraction_method: str = "llm",
     ) -> None:
         self._storage.add_finding(
             FindingRow(
@@ -402,7 +436,7 @@ class ResearchRunner:
                 evidence_span_end=claim.span_end,
                 confidence=claim.confidence,
                 verification_status=VerificationStatus.DIRECTLY_SUPPORTED.value,
-                extraction_method="llm",
+                extraction_method=extraction_method,
                 claim_subject=claim.subject,
                 claim_predicate=claim.predicate,
                 claim_object=claim.object,
@@ -569,6 +603,14 @@ class ResearchRunner:
             budget=budget,
             stats=stats,
         )
+        if self._llm_provider is None:
+            self._extract_deterministic_claims(
+                session_id=session_id,
+                source_id=source_id,
+                stored_text=stored_text,
+                target=target,
+                stats=stats,
+            )
 
         logger.info(
             "Extracted %s (%d chars, %d sensitive detections)",
@@ -676,6 +718,10 @@ class ResearchRunner:
             "llm_errors": 0,
             "llm_pages_skipped_egress": 0,
             "llm_skipped_budget": 0,
+            "identity_links_proposed": 0,
+            "single_source_claims": 0,
+            "corroborated_claims": 0,
+            "conflicting_claims": 0,
         }
         hit_limit = False
         had_query_errors = False
@@ -854,6 +900,45 @@ class ResearchRunner:
                 if page_budget_exhausted:
                     break
 
+            # Propose identity links between extracted sources. These are
+            # persisted as "proposed" only; nothing is auto-confirmed/merged.
+            extracted_sources = [
+                source
+                for source in self._storage.list_sources(session_id)
+                if source.status == SourceStatus.EXTRACTED.value
+            ]
+            proposals = propose_identity_links(
+                extracted_sources, request.target, self._config.identity
+            )
+            for proposal in proposals:
+                self._storage.add_identity_link(
+                    IdentityLinkRow(
+                        id=new_id("lnk"),
+                        session_id=session_id,
+                        left_source_id=proposal.left_source_id,
+                        right_source_id=proposal.right_source_id,
+                        score=proposal.score,
+                        level=proposal.level.value,
+                        signals=[signal.as_dict() for signal in proposal.signals],
+                        status=IdentityLinkStatus.PROPOSED.value,
+                    )
+                )
+            stats["identity_links_proposed"] = len(proposals)
+
+            # Cross-source claim verification: single_source / corroborated /
+            # conflicting. Sensitive detector findings keep directly_supported.
+            all_findings = self._storage.list_findings(session_id)
+            claim_statuses = assess_claim_statuses(all_findings, extracted_sources)
+            for finding in all_findings:
+                new_status = claim_statuses.get(finding.id)
+                if new_status is None:
+                    continue
+                stats[f"{new_status}_claims"] += 1
+                if finding.verification_status != new_status:
+                    self._storage.update_finding(
+                        finding.id, verification_status=new_status
+                    )
+
             cost_limit_reached = cost_limit_reached or budget.cost_cap_reached
             if status is SessionStatus.COMPLETED and (hit_limit or had_query_errors):
                 status = SessionStatus.PARTIAL
@@ -899,6 +984,10 @@ class ResearchRunner:
             cost_unknown_calls=budget.cost_unknown_calls,
             cost_limit_reached=cost_limit_reached,
             cost_warnings=tuple(cost_warnings),
+            identity_links_proposed=stats["identity_links_proposed"],
+            single_source_claims=stats["single_source_claims"],
+            corroborated_claims=stats["corroborated_claims"],
+            conflicting_claims=stats["conflicting_claims"],
             hit_limit=hit_limit,
             error=error_message,
         )
@@ -930,6 +1019,9 @@ class ResearchRunner:
                 "llm_errors": stats["llm_errors"],
                 "cost_usd": budget.spent_usd,
                 "cost_limit_reached": cost_limit_reached,
+                "identity_links_proposed": stats["identity_links_proposed"],
+                "corroborated_claims": stats["corroborated_claims"],
+                "conflicting_claims": stats["conflicting_claims"],
                 "hit_limit": hit_limit,
             },
         )

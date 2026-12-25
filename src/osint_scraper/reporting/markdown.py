@@ -87,6 +87,10 @@ def render_markdown(report: ReportData) -> str:
             "max_cost_usd",
             "cost_unknown_calls",
             "cost_limit_reached",
+            "identity_links_proposed",
+            "single_source_claims",
+            "corroborated_claims",
+            "conflicting_claims",
             "hit_limit",
         ):
             if key in summary and summary[key] is not None:
@@ -110,12 +114,14 @@ def render_markdown(report: ReportData) -> str:
     lines.append("## Sources examined")
     lines.append("")
     if report.sources:
-        lines.append("| Status | Domain | Title | URL | Redacted spans |")
-        lines.append("| --- | --- | --- | --- | --- |")
+        lines.append("| Status | Domain | Reliability | Title | URL | Redacted spans |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
         for source in report.sources:
+            reliability = report.source_reliability.get(source.id)
             lines.append(
-                f"| {_cell(source.status)} | {_cell(source.domain)} | {_cell(source.title)} | "
-                f"{_cell(source.url)} | {source.redaction_count} |"
+                f"| {_cell(source.status)} | {_cell(source.domain)} | "
+                f"{_cell(reliability.tier if reliability is not None else '-')} | "
+                f"{_cell(source.title)} | {_cell(source.url)} | {source.redaction_count} |"
             )
     else:
         lines.append("_No sources were examined._")
@@ -143,6 +149,76 @@ def render_markdown(report: ReportData) -> str:
             )
     else:
         lines.append("_No findings were recorded._")
+    lines.append("")
+
+    lines.append("## Contradictions")
+    lines.append("")
+    if report.contradictions:
+        lines.append("| Subject | Predicate | Conflicting values | Source IDs |")
+        lines.append("| --- | --- | --- | --- |")
+        for contradiction in report.contradictions:
+            lines.append(
+                f"| {_cell(contradiction.subject)} | {_cell(contradiction.predicate)} | "
+                f"{_cell(' | '.join(contradiction.objects))} | "
+                f"{_cell(', '.join(contradiction.source_ids))} |"
+            )
+    else:
+        lines.append("_No contradictions detected._")
+    lines.append("")
+    lines.append(
+        "_Claims are marked `corroborated` only when the same subject, predicate and object "
+        "appear on at least two independent registrable domains; differing objects for the "
+        "same subject/predicate are marked `conflicting`. This is a heuristic comparison of "
+        "extracted claims, not fact-checking._"
+    )
+    lines.append("")
+
+    sources_by_id = {source.id: source for source in report.sources}
+
+    def source_label(source_id: str) -> str:
+        source = sources_by_id.get(source_id)
+        if source is None:
+            return source_id
+        title = source.title or source.domain or source.url
+        return f"{title} ({source.domain})" if source.domain else title
+
+    lines.append("## Identity")
+    lines.append("")
+    lines.append(
+        "_Identity links are never auto-merged. Only links a user explicitly confirms form "
+        "clusters; proposed links require review with `osint-scraper identity confirm|reject "
+        "<link-id>`._"
+    )
+    lines.append("")
+    lines.append("### Confirmed clusters")
+    lines.append("")
+    if report.identity_clusters:
+        lines.append("| Cluster | Sources |")
+        lines.append("| --- | --- |")
+        for index, cluster in enumerate(report.identity_clusters, start=1):
+            members = "; ".join(source_label(sid) for sid in cluster.member_source_ids)
+            lines.append(f"| {index} | {_cell(members)} |")
+    else:
+        lines.append("_No confirmed identity clusters yet._")
+    lines.append("")
+    lines.append("### Proposed links for review")
+    lines.append("")
+    if report.identity_links:
+        lines.append("| Link ID | Status | Level | Score | Source A | Source B | Signals |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for link in report.identity_links:
+            signals = "; ".join(
+                f"{signal.get('name', '?')} ({signal.get('weight', 0)}): {signal.get('detail', '')}"
+                for signal in link.signals
+                if isinstance(signal, dict)
+            )
+            lines.append(
+                f"| {_cell(link.id)} | {_cell(link.status)} | {_cell(link.level)} | "
+                f"{link.score:.2f} | {_cell(source_label(link.left_source_id))} | "
+                f"{_cell(source_label(link.right_source_id))} | {_cell(signals)} |"
+            )
+    else:
+        lines.append("_No identity links were proposed._")
     lines.append("")
 
     lines.append("## Notes and limitations")

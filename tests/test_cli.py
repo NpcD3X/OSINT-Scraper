@@ -120,7 +120,7 @@ def _db(paths: AppPaths) -> Storage:
 def test_help_and_version(cli_env: AppPaths) -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for word in ("research", "providers", "sessions", "doctor", "config"):
+    for word in ("research", "providers", "sessions", "doctor", "config", "identity"):
         assert word in result.output
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
@@ -593,6 +593,166 @@ def test_research_cli_uses_configured_search_fallback(
     calls = storage.list_provider_calls(session.id)
     assert len([c for c in calls if c.provider == "mock" and c.kind == "search" and c.status == "ok"]) == 4
     assert len([c for c in calls if c.provider == "mock" and c.status == "failed"]) == 4
+
+
+PAGE_ID_ONE = (
+    "<html><head><title>Alice Example | Example Corp</title>"
+    '<meta name="author" content="Alice Example"></head><body><article>'
+    "<h1>Alice Example</h1><p>Alice Example works at Example Corp as a research lead. "
+    "She leads privacy work and public publications.</p></article></body></html>"
+)
+PAGE_ID_TWO = (
+    "<html><head><title>Alice Example - Profile</title>"
+    '<meta name="author" content="Alice Example"></head><body><article>'
+    "<h1>Alice Example</h1><p>Alice Example joined Example Corp in 2021. "
+    "This profile page has enough readable content for extraction.</p></article></body></html>"
+)
+
+
+def test_identity_cli_review_flow(cli_env: AppPaths, monkeypatch: pytest.MonkeyPatch) -> None:
+    url_one = "https://example.com/alice-story"
+    url_two = "https://example.org/alice-profile"
+    transport, _calls = make_transport(
+        {
+            url_one: (200, "text/html", PAGE_ID_ONE),
+            url_two: (200, "text/html", PAGE_ID_TWO),
+        }
+    )
+    resolver = resolver_for()
+    hits = [
+        SearchHit(title="Alice Example | Example Corp", url=url_one),
+        SearchHit(title="Alice Example - Profile", url=url_two),
+    ]
+
+    def fake_search(name, config, secrets):
+        return MockSearchProvider(
+            responder=lambda query, max_results: hits if query == '"Alice Example"' else []
+        )
+
+    def fake_extract(name, config, secrets):
+        return DirectHttpExtractor(
+            config.research.http, resolver=resolver, transport=transport
+        )
+
+    monkeypatch.setattr(research_mod, "build_search_provider", fake_search)
+    monkeypatch.setattr(research_mod, "build_extraction_provider", fake_extract)
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-dummy-key")
+
+    result = runner.invoke(
+        app,
+        [
+            "research",
+            "--target",
+            "Alice Example",
+            "--type",
+            "person",
+            "--purpose",
+            "personal_audit",
+            "--relationship",
+            "self",
+            "--depth",
+            "quick",
+            "--sensitive-consent",
+            "no",
+        ],
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Findings" in text
+    assert "deterministic" in text
+    assert "Identity links (never auto-merged)" in text
+    assert "strong_possible" in text
+    assert "author_matches_target" in text
+
+    storage = _db(cli_env)
+    session = storage.list_sessions()[0]
+    links = storage.list_identity_links(session.id)
+    assert len(links) == 1
+    link_id = links[0].id
+    assert link_id in text
+    assert session.summary["identity_links_proposed"] == 1
+    assert session.summary["claims_extracted"] == 2
+
+    result = runner.invoke(app, ["identity", "list", session.id])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert link_id in text
+    assert "proposed" in text
+    assert "strong_possible" in text
+    assert "author_matches_target" in text
+
+    result = runner.invoke(app, ["identity", "clusters", session.id])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "No confirmed identity clusters yet." in text
+    assert "1 proposed link(s) awaiting review" in text
+    assert "example.com" in text
+    assert "example.org" in text
+
+    result = runner.invoke(
+        app, ["identity", "confirm", link_id, "--reason", "same byline and name"]
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Confirmed link" in text
+    link = storage.get_identity_link(link_id)
+    assert link is not None
+    assert link.status == "confirmed"
+    assert link.reason == "same byline and name"
+    assert link.reviewed_at is not None
+    events = storage.list_audit_events(session.id)
+    assert events[-1].event == "identity_link_confirmed"
+    assert events[-1].details["link_id"] == link_id
+
+    result = runner.invoke(app, ["identity", "clusters", session.id])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Confirmed identity clusters" in text
+    assert "example.com" in text
+    assert "example.org" in text
+
+    result = runner.invoke(app, ["sessions", "report", session.id, "--format", "json"])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["identity"]["links"][0]["status"] == "confirmed"
+    assert len(payload["identity"]["clusters"]) == 1
+    assert len(payload["identity"]["clusters"][0]["member_source_ids"]) == 2
+
+    result = runner.invoke(app, ["sessions", "report", session.id, "--format", "markdown"])
+    assert result.exit_code == 0
+    assert "## Identity" in result.output
+    assert "Confirmed clusters" in result.output
+    assert link_id in result.output
+
+    result = runner.invoke(
+        app, ["identity", "reject", link_id, "--reason", "actually different people"]
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Rejected link" in text
+    link = storage.get_identity_link(link_id)
+    assert link is not None
+    assert link.status == "rejected"
+    assert link.reason == "actually different people"
+    assert storage.list_audit_events(session.id)[-1].event == "identity_link_rejected"
+
+    result = runner.invoke(app, ["identity", "clusters", session.id])
+    assert result.exit_code == 0
+    assert "No confirmed identity clusters yet." in _output(result)
+
+    result = runner.invoke(app, ["identity", "list", session.id])
+    assert result.exit_code == 0
+    assert "No proposed identity links are awaiting review" in _output(result)
+    assert link_id not in _output(result)
+
+    result = runner.invoke(app, ["identity", "list", session.id, "--all"])
+    assert result.exit_code == 0
+    assert link_id in _output(result)
+    assert "rejected" in _output(result)
+
+    result = runner.invoke(app, ["identity", "confirm", "lnk_missing"])
+    assert result.exit_code == 1
+    assert "No identity link with id" in _output(result)
 
 
 def test_research_interactive_llm_selection_without_egress_consent_needed(

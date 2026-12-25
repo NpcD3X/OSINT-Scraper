@@ -10,6 +10,7 @@ import typer
 from osint_scraper import __version__
 from osint_scraper.cli.commands.config_cmd import config_app
 from osint_scraper.cli.commands.doctor import doctor
+from osint_scraper.cli.commands.identity import identity_app
 from osint_scraper.cli.commands.providers import providers_app
 from osint_scraper.cli.commands.research import research
 from osint_scraper.cli.commands.sessions import sessions_app
@@ -50,6 +51,7 @@ def _root(
 app.add_typer(config_app, name="config")
 app.add_typer(providers_app, name="providers")
 app.add_typer(sessions_app, name="sessions")
+app.add_typer(identity_app, name="identity")
 app.command("doctor")(doctor)
 app.command("research")(research)
 

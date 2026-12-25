@@ -54,7 +54,44 @@ def _migration_002(connection: Connection) -> None:
             connection.exec_driver_sql(f"ALTER TABLE findings ADD COLUMN {name} {ddl}")
 
 
-MIGRATIONS: list[Callable[[Connection], None]] = [_migration_001, _migration_002]
+def _migration_003(connection: Connection) -> None:
+    """Add the identity_links table (idempotent for fresh databases)."""
+    exists = connection.exec_driver_sql(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='identity_links'"
+    ).first()
+    if exists is not None:
+        return
+    connection.exec_driver_sql(
+        """
+        CREATE TABLE identity_links (
+            id VARCHAR(32) NOT NULL PRIMARY KEY,
+            session_id VARCHAR(32) NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            left_source_id VARCHAR(32) NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            right_source_id VARCHAR(32) NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            score FLOAT NOT NULL,
+            level VARCHAR(32) NOT NULL,
+            signals JSON NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'proposed',
+            reason TEXT,
+            created_at DATETIME NOT NULL,
+            reviewed_at DATETIME
+        )
+        """
+    )
+    connection.exec_driver_sql(
+        "CREATE UNIQUE INDEX uq_identity_link_pair ON identity_links "
+        "(session_id, left_source_id, right_source_id)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX ix_identity_link_session_status ON identity_links (session_id, status)"
+    )
+
+
+MIGRATIONS: list[Callable[[Connection], None]] = [
+    _migration_001,
+    _migration_002,
+    _migration_003,
+]
 SCHEMA_VERSION = len(MIGRATIONS)
 
 

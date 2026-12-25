@@ -6,10 +6,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from osint_scraper.domain.enums import SensitiveScope, Sensitivity
+from osint_scraper.domain.enums import SensitiveScope, Sensitivity, TargetKind
+from osint_scraper.domain.models import Target
 from osint_scraper.errors import ReportError
-from osint_scraper.storage.models import ConsentRow, FindingRow, QueryRow, SessionRow, SourceRow
+from osint_scraper.identity.resolution import IdentityCluster, confirmed_clusters
+from osint_scraper.storage.models import (
+    ConsentRow,
+    FindingRow,
+    IdentityLinkRow,
+    QueryRow,
+    SessionRow,
+    SourceRow,
+)
 from osint_scraper.storage.repository import Storage
+from osint_scraper.verification.assessment import (
+    Contradiction,
+    SourceReliability,
+    assess_source_reliability,
+    find_contradictions,
+)
 
 REDACTED_SENSITIVE = "[REDACTED:sensitive]"
 
@@ -40,6 +55,10 @@ class ReportData:
     queries: list[QueryRow]
     sources: list[SourceRow]
     findings: list[FindingView]
+    identity_links: list[IdentityLinkRow]
+    identity_clusters: list[IdentityCluster]
+    source_reliability: dict[str, SourceReliability]
+    contradictions: list[Contradiction]
     include_sensitive: bool
     generated_at: datetime
 
@@ -87,16 +106,31 @@ def build_report(
     can_include = (
         include_sensitive and session.sensitive_scope == SensitiveScope.FULL.value
     )
+    raw_findings = storage.list_findings(session_id)
     findings = [
-        _finding_view(row, include_sensitive=can_include)
-        for row in storage.list_findings(session_id)
+        _finding_view(row, include_sensitive=can_include) for row in raw_findings
     ]
+    sources = storage.list_sources(session_id)
+    identity_links = storage.list_identity_links(session_id)
+    target = Target(
+        kind=TargetKind(session.target_kind),
+        value=session.target_value,
+        context=session.target_context,
+    )
+    source_reliability = {
+        source.id: assess_source_reliability(source, target) for source in sources
+    }
+    contradictions = find_contradictions(raw_findings, sources)
     return ReportData(
         session=session,
         consent=storage.get_consent(session_id),
         queries=storage.list_queries(session_id),
-        sources=storage.list_sources(session_id),
+        sources=sources,
         findings=findings,
+        identity_links=identity_links,
+        identity_clusters=confirmed_clusters(sources, identity_links),
+        source_reliability=source_reliability,
+        contradictions=contradictions,
         include_sensitive=can_include,
         generated_at=datetime.now(UTC),
     )

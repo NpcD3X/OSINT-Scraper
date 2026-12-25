@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import tomlkit
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from osint_scraper import __version__
 from osint_scraper.config.paths import AppPaths
@@ -94,12 +94,34 @@ class ResearchSettings(BaseModel):
 
 
 class LlmSettings(BaseModel):
-    """Limits for optional LLM-assisted claim extraction."""
+    """Limits for optional LLM-assisted and deterministic claim extraction."""
 
     model_config = ConfigDict(extra="forbid")
 
     max_input_chars: int = Field(default=12_000, ge=500, le=500_000)
     max_claims_per_page: int = Field(default=25, ge=1, le=200)
+
+
+class IdentitySettings(BaseModel):
+    """Thresholds and signal weights for deterministic identity-link proposals."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    strong_threshold: float = Field(default=0.65, ge=0, le=1)
+    weak_threshold: float = Field(default=0.35, ge=0, le=1)
+    weight_same_domain: float = Field(default=0.25, ge=0, le=1)
+    weight_same_author: float = Field(default=0.15, ge=0, le=1)
+    weight_author_is_target: float = Field(default=0.6, ge=0, le=1)
+    weight_target_domain_anchor: float = Field(default=0.8, ge=0, le=1)
+    weight_handle_in_urls: float = Field(default=0.6, ge=0, le=1)
+    weight_context_match: float = Field(default=0.2, ge=0, le=1)
+    weight_title_mention: float = Field(default=0.1, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def _thresholds_ordered(self) -> IdentitySettings:
+        if self.weak_threshold > self.strong_threshold:
+            raise ValueError("weak_threshold must not exceed strong_threshold")
+        return self
 
 
 class ReportingSettings(BaseModel):
@@ -174,6 +196,7 @@ class AppConfig(BaseModel):
     )
     research: ResearchSettings = Field(default_factory=ResearchSettings)
     llm: LlmSettings = Field(default_factory=LlmSettings)
+    identity: IdentitySettings = Field(default_factory=IdentitySettings)
     reporting: ReportingSettings = Field(default_factory=ReportingSettings)
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
 

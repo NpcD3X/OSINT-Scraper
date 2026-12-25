@@ -78,6 +78,10 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             "max_cost_usd",
             "cost_unknown_calls",
             "cost_limit_reached",
+            "identity_links_proposed",
+            "single_source_claims",
+            "corroborated_claims",
+            "conflicting_claims",
             "hit_limit",
         ):
             if key in summary and summary[key] is not None:
@@ -107,15 +111,18 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         stable = Table(title="Sources examined")
         stable.add_column("Status")
         stable.add_column("Domain")
+        stable.add_column("Reliability")
         stable.add_column("Title")
         stable.add_column("URL")
         for source in report.sources:
             title_text = source.title or "-"
             if source.redaction_count:
                 title_text = f"{title_text} ({source.redaction_count} redacted span(s))"
+            reliability = report.source_reliability.get(source.id)
             stable.add_row(
                 escape(source.status),
                 escape(source.domain or "-"),
+                escape(reliability.tier if reliability is not None else "-"),
                 escape(title_text),
                 escape(source.url),
             )
@@ -143,3 +150,68 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         console.print(ftable)
     else:
         console.print("No findings were recorded.")
+
+    if report.contradictions:
+        ctable = Table(title="Contradictions (conflicting objects for the same subject/predicate)")
+        ctable.add_column("Subject")
+        ctable.add_column("Predicate")
+        ctable.add_column("Conflicting values")
+        ctable.add_column("Source IDs")
+        for contradiction in report.contradictions:
+            ctable.add_row(
+                escape(contradiction.subject),
+                escape(contradiction.predicate),
+                escape(" | ".join(contradiction.objects)),
+                escape(", ".join(contradiction.source_ids)),
+            )
+        console.print(ctable)
+
+    def source_label(source_id: str) -> str:
+        source = sources_by_id.get(source_id)
+        if source is None:
+            return source_id
+        label = source.title or source.domain or source.url
+        if source.domain:
+            label = f"{label} ({source.domain})"
+        return label
+
+    sources_by_id = {source.id: source for source in report.sources}
+    if report.identity_clusters:
+        ctable = Table(title="Confirmed identity clusters (user-confirmed)")
+        ctable.add_column("#", justify="right")
+        ctable.add_column("Sources")
+        for index, cluster in enumerate(report.identity_clusters, start=1):
+            members = "; ".join(source_label(sid) for sid in cluster.member_source_ids)
+            ctable.add_row(str(index), escape(members))
+        console.print(ctable)
+    if report.identity_links:
+        itable = Table(title="Identity links (never auto-merged)")
+        itable.add_column("Link ID")
+        itable.add_column("Status")
+        itable.add_column("Level")
+        itable.add_column("Score", justify="right")
+        itable.add_column("Source A")
+        itable.add_column("Source B")
+        itable.add_column("Signals")
+        for link in report.identity_links:
+            signal_text = "; ".join(
+                f"{signal.get('name', '?')}: {signal.get('detail', '')}"
+                for signal in link.signals
+                if isinstance(signal, dict)
+            )
+            itable.add_row(
+                escape(link.id),
+                escape(link.status),
+                escape(link.level),
+                f"{link.score:.2f}",
+                escape(source_label(link.left_source_id)),
+                escape(source_label(link.right_source_id)),
+                escape(signal_text or "-"),
+            )
+        console.print(itable)
+        console.print(
+            "[dim]Review with: osint-scraper identity confirm|reject <link-id>. "
+            "Only confirmed links form clusters.[/dim]"
+        )
+    else:
+        console.print("No identity links were proposed (name-only matches are not linked).")

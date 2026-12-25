@@ -161,7 +161,10 @@ async def test_llm_claim_extraction_stores_only_verified_claims(
     findings = storage.list_findings(summary.session_id)
     assert len(findings) == 2
     assert all(f.extraction_method == "llm" for f in findings)
-    assert all(f.verification_status == "directly_supported" for f in findings)
+    assert all(f.verification_status == "single_source" for f in findings)
+    assert summary.single_source_claims == 2
+    assert summary.corroborated_claims == 0
+    assert summary.conflicting_claims == 0
     assert all(f.sensitivity == "professional" for f in findings)
     assert all(f.category == "employment" for f in findings)
     assert {f.claim_predicate for f in findings} == {"works at", "joined"}

@@ -13,6 +13,7 @@ from osint_scraper.storage.models import (
     AuditEventRow,
     ConsentRow,
     FindingRow,
+    IdentityLinkRow,
     LeadRow,
     ProviderCallRow,
     QueryRow,
@@ -146,6 +147,16 @@ class Storage:
             )
             return list(session.scalars(stmt))
 
+    def update_finding(self, finding_id: str, **fields: Any) -> None:
+        with self.database.session() as session:
+            row = session.get(FindingRow, finding_id)
+            if row is None:
+                raise KeyError(f"Unknown finding: {finding_id}")
+            for key, value in fields.items():
+                if not hasattr(row, key):
+                    raise AttributeError(f"Unknown finding field: {key}")
+                setattr(row, key, value)
+
     def add_lead(self, row: LeadRow) -> None:
         with self.database.session() as session:
             session.add(row)
@@ -172,6 +183,35 @@ class Storage:
                 .order_by(ProviderCallRow.created_at, ProviderCallRow.id)
             )
             return list(session.scalars(stmt))
+
+    # -- identity links ---------------------------------------------------------
+    def add_identity_link(self, row: IdentityLinkRow) -> None:
+        with self.database.session() as session:
+            session.add(row)
+
+    def get_identity_link(self, link_id: str) -> IdentityLinkRow | None:
+        with self.database.session() as session:
+            return session.get(IdentityLinkRow, link_id)
+
+    def list_identity_links(
+        self, session_id: str, *, statuses: set[str] | None = None
+    ) -> list[IdentityLinkRow]:
+        with self.database.session() as session:
+            stmt = select(IdentityLinkRow).where(IdentityLinkRow.session_id == session_id)
+            if statuses is not None:
+                stmt = stmt.where(IdentityLinkRow.status.in_(sorted(statuses)))
+            stmt = stmt.order_by(IdentityLinkRow.created_at, IdentityLinkRow.id)
+            return list(session.scalars(stmt))
+
+    def update_identity_link(self, link_id: str, **fields: Any) -> None:
+        with self.database.session() as session:
+            row = session.get(IdentityLinkRow, link_id)
+            if row is None:
+                raise KeyError(f"Unknown identity link: {link_id}")
+            for key, value in fields.items():
+                if not hasattr(row, key):
+                    raise AttributeError(f"Unknown identity link field: {key}")
+                setattr(row, key, value)
 
     # -- blobs ----------------------------------------------------------------
     def source_hashes(self, session_id: str) -> set[str]:

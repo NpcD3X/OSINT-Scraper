@@ -228,9 +228,13 @@ def test_migration_002_upgrades_v1_findings_table(tmp_path: Path) -> None:
                 str(row[1]) for row in sql.exec_driver_sql("PRAGMA table_info(findings)")
             }
             version = int(sql.exec_driver_sql("PRAGMA user_version").scalar_one())
+            identity_table = sql.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='identity_links'"
+            ).first()
     finally:
         database.close()
-    assert version == SCHEMA_VERSION == 2
+    assert version == SCHEMA_VERSION == 3
+    assert identity_table is not None
     assert {
         "evidence_quote",
         "extraction_method",

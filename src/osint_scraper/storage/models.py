@@ -204,3 +204,39 @@ class AuditEventRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
+
+
+class IdentityLinkRow(Base):
+    """A proposed/confirmed/rejected link between two extracted sources.
+
+    Links are *never* auto-confirmed. Clusters are derived from links with
+    ``status == "confirmed"`` only, so human review controls merges.
+    """
+
+    __tablename__ = "identity_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id", "left_source_id", "right_source_id", name="uq_identity_link_pair"
+        ),
+        Index("ix_identity_link_session_status", "session_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    left_source_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("sources.id", ondelete="CASCADE"), nullable=False
+    )
+    right_source_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("sources.id", ondelete="CASCADE"), nullable=False
+    )
+    score: Mapped[float] = mapped_column(Float, nullable=False)
+    level: Mapped[str] = mapped_column(String(32), nullable=False)
+    signals: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="proposed", nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
