@@ -19,5 +19,5 @@ Evidence content is stored outside the database in a content-addressed, gzip-com
 - No autogeneration/downgrade tooling; if schema churn grows or branching migrations are needed, switch to Alembic (the SQLAlchemy models are compatible).
 - WAL mode and `foreign_keys=ON` must be set per connection (the engine event listener handles this).
 - Blob deletion is garbage-collected at the application level (`sessions delete` removes unreferenced blobs); SQLite does not manage blob files.
-- Full-text search (FTS5) and automatic retention/VACUUM are planned, not yet implemented.
+- Full-text search (FTS5) and automatic SQLite VACUUM/DB compaction are planned, not yet implemented. Raw-snapshot blob retention is implemented separately (`reporting.snapshot_ttl_days`, see [ADR 0008](0008-evidence-archives-retention-and-sensitive-expansion.md)); it does not compact the SQLite file.
 - The database is not encrypted at rest; at-rest protection relies on OS disk encryption until an optional SQLCipher adapter is evaluated.

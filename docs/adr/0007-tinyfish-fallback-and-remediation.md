@@ -23,7 +23,7 @@ The roadmap called for a second live search adapter, TinyFish extraction and a r
   - Fallback only when direct fetch was policy-allowed and was `FetchUnsupported`/`ExtractionError` or returned text shorter than `research.extraction_fallback_min_chars` (default 200).
   - Before calling TinyFetch, re-check URL validity, public DNS and robots.txt using `SafeFetcher.check_policy`; a blocked result is final.
   - If direct text was short but usable and TinyFetch fails, keep the short direct document; otherwise raise `FetchFailed`.
-- CLI builds HybridExtractor only when `providers.tinyfetch` is ready (key configured + enabled). `ExtractedDocument.extraction_provider = "tinyfetch"` records which path produced the page. TinyFetch fallback calls are currently not retried/logged/costed by the runner — documented limitation (threat model L14, roadmap).
+- CLI builds HybridExtractor only when `providers.tinyfetch` is ready (key configured + enabled). `ExtractedDocument.extraction_provider = "tinyfetch"` records which path produced the page. *(Later superseded — fallback calls are now retried/logged/costed and failed attempts logged in `provider_calls`; see the Update section below and [ADR 0008](0008-evidence-archives-retention-and-sensitive-expansion.md).)*
 
 ### Remediation v1
 
@@ -37,7 +37,7 @@ The roadmap called for a second live search adapter, TinyFish extraction and a r
 ## Update after live TinyFish test (2026-12-25)
 
 - TinySearch and TinyFetch both worked live. TinySearch is listed before Tavily, making it the preferred default search provider when both keys are configured (TinyFish's free allowance is much larger; Tavily can still be forced or configured as `search_fallback`).
-- TinyFetch fallback retries retryable TinyFish provider errors under `research.retry` with a circuit breaker inside `HybridExtractor`. Successful TinyFetch calls are logged in `provider_calls` (`kind="extraction"`, `units=1`, TinyFish `latency_ms` when present) and costed from `[providers.tinyfetch.pricing]` toward the local ledger/soft cap when configured. Failed TinyFetch attempts are still recorded on the source row rather than `provider_calls`; pre-run cost warnings do not predict TinyFetch usage.
+- TinyFetch fallback retries retryable TinyFish provider errors under `research.retry` with a circuit breaker inside `HybridExtractor`. Successful TinyFetch calls are logged in `provider_calls` (`kind="extraction"`, `units=1`, TinyFish `latency_ms` when present) and costed from `[providers.tinyfetch.pricing]` toward the local ledger/soft cap when configured. *(Superseded by [ADR 0008](0008-evidence-archives-retention-and-sensitive-expansion.md): failed TinyFetch attempts are now also logged as failed `provider_calls` rows through the router's attempt sink, and pre-run cost warnings include a ready `tinyfetch` fallback with missing pricing.)*
 - Fallback failure classification: if direct extraction failed/was unsupported and TinyFetch returns no readable text, the source is `extraction_failed`; TinyFetch fetch errors are `fetch_failed` (a live PDF fallback returned no readable text).
 - TinySearch `research.search_fallback` direction is now typically `["tavily"]` with TinySearch primary.
 

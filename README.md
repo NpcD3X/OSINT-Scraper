@@ -29,17 +29,22 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Deduplication (canonical URLs) + content-addressed evidence blobs | Implemented |
 | Policy-bound fetcher: robots.txt, SSRF guard, redirect re-validation, size/content-type limits, per-host delay | Implemented |
 | SQLite session history + append-only audit events | Implemented |
-| Sensitive-data policy matrix, email + international phone detection, redaction before storage | Implemented (v0.1 detectors) |
+| Sensitive-data policy matrix, consent-gated redaction before storage | Implemented (v0.2 detectors) |
 | Reports: terminal, Markdown, JSON, redaction controls | Implemented |
 | Session deletion including unreferenced evidence blobs | Implemented |
 | Output validation: ruff, mypy, pytest suite, CI | Implemented |
-| Cost ledger + soft budget caps (`per_run_usd`/`monthly_usd`, user-configured pricing, warnings) | Implemented (soft caps; no hardcoded vendor prices) |
+| Cost ledger + soft budget caps (`per_run_usd`/`monthly_usd`, user-configured pricing, warnings) | Implemented (soft caps; no hardcoded vendor prices; TinyFetch failures/usage logged, pre-run warnings include TinyFetch) |
 | Rule-based deterministic claim extraction (when no LLM provider is selected) | Implemented (conservative sentence patterns) |
 | Deterministic identity-link proposals + CLI review queue (confirm/reject, audit trail, never auto-merged) | Implemented |
 | Source reliability tiers, cross-source claim corroboration, contradiction detection | Implemented (heuristic v1) |
 | Remediation register, removal guidance, request drafts, status tracker and recheck | Implemented (draft-only; `verified_removed` only via recheck) |
-| Evidence archive ZIP, screenshot capture, raw-snapshot TTL cleanup | Planned |
-| Optional Playwright browser extractor | Planned |
+| Reporting: methodology, coverage gaps, claim-verification and privacy-exposure summaries | Implemented |
+| Sensitive data: email, phone, labelled DOB/address/identifier detection; credential-like spans always redacted (values never stored) | Implemented (conservative v0.2 detectors) |
+| Evidence archive ZIP + SHA-256 manifest + `sessions verify-archive` | Implemented |
+| Raw-snapshot TTL retention (`reporting.snapshot_ttl_days`, auto-prune and `sessions prune-snapshots`) | Implemented |
+| Near-duplicate page detection (SimHash, `sources.status = duplicate`, no duplicate claims/findings) | Implemented (configurable threshold) |
+| Property-based tests (Hypothesis), prompt-injection fixtures, CI dependency audit + licence check | Implemented |
+| Screenshot capture, optional Playwright browser extractor, lead expansion, persistent search cache | Planned |
 
 ## Installation
 
@@ -128,8 +133,10 @@ For development installs with pip, use `python -m pip install -e ".[dev]"` inste
 osint-scraper doctor
 
 # 2. Configure a search provider key (required for live research today)
-export TAVILY_API_KEY="tvly-..."
-#    or store it in the OS keyring:
+export TINYFISH_API_KEY="tf-..."            # preferred: TinySearch (+ TinyFetch fallback)
+export TAVILY_API_KEY="tvly-..."            # or Tavily (explicit / fallback)
+#    or store them in the OS keyring:
+#    osint-scraper providers set-key tinysearch
 #    osint-scraper providers set-key tavily
 
 # 3. Optional: configure an LLM for claim extraction
@@ -177,6 +184,8 @@ rm -rf ~/.config/osint-scraper ~/.local/share/osint-scraper
 - **External LLM claims are skipped in a full-scope session** — when sensitive discovery is enabled for a self/authorised personal audit, no page text is sent to an external LLM unless you explicitly pass `--external-ai-sensitive-consent` (or answer yes in the guided flow). Use local Ollama or grant consent for that session if appropriate.
 - **`Cost warning: pricing is not set`** — you configured a cost cap but did not set rates for an active provider. Add `[providers.<name>.pricing]` rates (see [Cost caps and budgets](#cost-caps-and-budgets)); until then those calls are recorded as cost-unknown and the cap cannot stop them.
 - **`status: partial`** — a configured query/page/time/cost budget was reached or a recoverable query failure occurred. Results collected so far are saved and reported.
+- **`sessions verify-archive` reports a SHA-256 or size mismatch** — the archive was modified, truncated or corrupted after export; do not trust its reports or evidence blobs. Re-export from the local database and compare hashes.
+- **Raw snapshots are missing after some time** — `reporting.snapshot_ttl_days` (default 30) prunes raw HTML snapshots older than the TTL at the end of each run; extracted text evidence is kept. Use `sessions prune-snapshots --dry-run` to inspect. Set the TTL to `0` to disable automatic pruning.
 - **Inspect paths** — run `osint-scraper config path` and `osint-scraper config show` (the latter never shows secrets).
 
 ## Configure providers
@@ -206,7 +215,7 @@ osint-scraper providers test openrouter
 osint-scraper providers test ollama
 ```
 
-**TinySearch** is the preferred live search adapter when its key is configured (it is listed before Tavily, so the default "first ready" search provider is TinySearch; TinyFish's free plan has a much larger allowance than Tavily's ~1,000 credits, at some query latency cost). To fall back to Tavily when TinySearch fails, set `research.search_fallback = ["tavily"]`; to use Tavily as primary instead, pass `--search-provider tavily`. **TinyFetch** is used automatically as an extraction fallback when a TinyFish key is configured and enabled: direct HTTP still runs first, and TinyFetch is only tried when the direct fetch was policy-allowed but returned unsupported/empty/thin content (below `research.extraction_fallback_min_chars`, default 200). Robots-disallowed, private-address, HTTP-error or otherwise policy-blocked URLs are **never** sent to TinyFish. Successful TinyFetch fallback calls are logged in `provider_calls` and, when `[providers.tinyfetch.pricing]` is configured, counted in the cost ledger/soft caps; retryable TinyFish provider errors during fallback are retried with the standard backoff/breaker policy.
+**TinySearch** is the preferred live search adapter when its key is configured (it is listed before Tavily, so the default "first ready" search provider is TinySearch; TinyFish's free plan has a much larger allowance than Tavily's ~1,000 credits, at some query latency cost). To fall back to Tavily when TinySearch fails, set `research.search_fallback = ["tavily"]`; to use Tavily as primary instead, pass `--search-provider tavily`. **TinyFetch** is used automatically as an extraction fallback when a TinyFish key is configured and enabled: direct HTTP still runs first, and TinyFetch is only tried when the direct fetch was policy-allowed but returned unsupported/empty/thin content (below `research.extraction_fallback_min_chars`, default 200). Robots-disallowed, private-address, HTTP-error or otherwise policy-blocked URLs are **never** sent to TinyFish. Successful TinyFetch fallback calls are logged in `provider_calls` and, when `[providers.tinyfetch.pricing]` is configured, counted in the cost ledger/soft caps; retryable TinyFish provider errors during fallback are retried with the standard backoff/breaker policy, and every failed TinyFetch attempt is logged as a failed `provider_calls` row. When a cost cap is configured without TinyFish pricing, the pre-run cost warnings now include the `tinyfetch` extraction fallback as well.
 
 If the keyring is unavailable (common on headless Linux), use environment variables. Keyring reads time out quickly so a missing secret service never hangs the CLI. See [docs/providers.md](docs/providers.md) for endpoints, egress, fallback rules and costs.
 
@@ -281,14 +290,20 @@ monthly_usd = 20.0
 per_call_usd = 0.005          # example only — use your provider's current price
 # per_unit_usd = 0.0          # optional: per returned search hit
 
+[providers.tinysearch.pricing]
+per_call_usd = 0.0            # example: TinyFish free-plan allowance (use your own rate)
+
+[providers.tinyfetch.pricing]
+per_call_usd = 0.0            # example: TinyFish free-plan allowance (use your own rate)
+
 [providers.openrouter.pricing]
 input_per_million_usd = 0.50  # example only
 output_per_million_usd = 1.50 # example only
 ```
 
-- Each successful search/LLM call records estimated `cost_usd` plus units (hits or tokens) in the local call ledger; failed attempts record no cost.
-- `per_run_usd` and `monthly_usd` (current UTC calendar month) are **soft caps**: once recorded known spend reaches the effective cap, no new search queries are scheduled and LLM extraction is skipped for remaining pages (`llm_skipped_budget`). Calls already in flight can overshoot slightly; local Ollama defaults to `per_call_usd = 0.0`.
-- If a cap is configured without pricing for an active provider, calls are marked cost-unknown (`cost_unknown_calls`) and the report prints a cost warning. A cap configured without pricing is advisory only.
+- Each successful search/LLM/TinyFetch call records estimated `cost_usd` plus units (hits, tokens, or 1 per TinyFetch URL) in the local call ledger; failed attempts (including failed TinyFetch attempts) record no cost but are logged in `provider_calls`.
+- `per_run_usd` and `monthly_usd` (current UTC calendar month) are **soft caps**: once recorded known spend reaches the effective cap, no new search queries are scheduled and LLM extraction is skipped for remaining pages (`llm_skipped_budget`). Calls already in flight can overshoot slightly; local Ollama defaults to `per_call_usd = 0.0`. Caps are checked at search/LLM call boundaries; an in-flight TinyFetch fallback is not cancelled mid-call.
+- If a cap is configured without pricing for an active provider (search, LLM, or a ready TinyFetch extraction fallback), calls are marked cost-unknown (`cost_unknown_calls`) and the report prints a cost warning. A cap configured without pricing is advisory only. Setting `per_call_usd = 0.0` is valid when you rely on TinyFish's free allowance; no vendor prices are hardcoded.
 - Full details and formulas: [docs/configuration.md](docs/configuration.md#cost-ledger-and-budget-caps).
 
 ### Resilience and concurrency
@@ -306,8 +321,10 @@ Consent is session-specific, recorded in the database and included in reports.
 | Personal audit, `self` or `authorised` | **Full scope.** Personal-sensitive findings are stored locally in full, shown in the local terminal; exports stay redacted unless `--include-sensitive` is passed. | Nothing sensitive is stored; detected values are redacted before storage. |
 | Company audit / public company / other, or `third_party` | **Professional-only scope.** Personal-sensitive values are redacted before storage; no sensitive findings are recorded. | Nothing sensitive is stored. |
 
-- Credentials and authentication secrets are never stored.
-- Raw HTML snapshots are off by default and are only stored under full scope when `reporting.include_raw_snapshots = true`.
+- **Detectors (conservative, label-gated):** personal email, international phone, explicitly labelled dates of birth, single-line labelled postal addresses, and labelled national identifiers (national ID/identity number, SSN, passport, driver's licence, tax ID). In limited/no scope all detected spans (and credential-like spans) are replaced with `[REDACTED:<category>]` before hashing/storage; in full scope PII findings are stored with exact spans and become remediation items.
+- **Credentials and authentication secrets are never stored.** A separate detector finds private-key blocks, common token formats and `password: …`/`api_key = …` assignments; only spans are kept (never the value), they are redacted in **every** scope (including full scope and raw HTML snapshots before storage), never become findings/remediation items, and the audit trail records only a content-free `credentials_redacted` count.
+- Raw HTML snapshots are off by default and are only stored under full scope when `reporting.include_raw_snapshots = true`; snapshots are subject to `reporting.snapshot_ttl_days` pruning.
+- Near-duplicate pages (SimHash similarity `>= research.near_duplicate_threshold`, default 0.92, for text `>= research.near_duplicate_min_chars`, default 200) are stored as evidence with source status `duplicate` but do not produce duplicate sensitive findings, remediation items or claims. Set the threshold to `0` to disable.
 - External LLM egress in a full-scope session requires separate session consent for all page text; outside full scope external providers receive redacted text. Local Ollama keeps text on your machine.
 - If the search provider or a site is unreachable or blocked, the source is listed with its status; blocked requests are never bypassed or retried through another provider.
 
@@ -319,9 +336,15 @@ osint-scraper sessions show <session-id>
 osint-scraper sessions report <session-id> --format markdown
 osint-scraper sessions report <session-id> --format json --output report.json
 osint-scraper sessions report <session-id> --format markdown --include-sensitive
+osint-scraper sessions archive <session-id> --output session.zip
+osint-scraper sessions verify-archive session.zip
+osint-scraper sessions prune-snapshots --dry-run
 osint-scraper sessions delete <session-id> --yes
 ```
 
+- Reports include **Methodology**, **Coverage and gaps**, **Claim verification summary** (unconfirmed claims are listed), and **Privacy exposure summary** sections in addition to Session/Summary/Queries/Sources/Findings/Contradictions/Identity/Remediation. For a full-scope session with raw snapshots you may see `raw_snapshots_pruned`; credential-like spans are reported only as a count (`credentials_redacted`) and never as values.
+- **Evidence archive (`sessions archive`):** writes a `0600` ZIP with `manifest.json` (schema `evidence-archive-v1`, SHA-256 + size for every member), `report.json`, `report.md` and referenced evidence blobs under `evidence/<sha256>.txt.gz`. It is **redacted by default**: non-full-scope stored blobs are already redacted and are included; a full-scope session's blobs (unredacted extracted text and raw HTML) are **omitted** unless `--include-sensitive` is passed. `sessions verify-archive` checks membership, unsafe/duplicate paths, sizes, SHA-256 digests and that `report.json`'s session id matches the manifest. Verification proves archive integrity, not that the underlying research is true.
+- **Raw-snapshot retention:** raw HTML snapshots older than `reporting.snapshot_ttl_days` (default 30) are pruned automatically at the end of a run and via `sessions prune-snapshots [--days N] [--dry-run]`. Pruning clears the source's `raw_hash`, deletes the blob only if no source still references it, writes a `raw_snapshots_pruned` audit event, and never touches extracted-text blobs. TTL `0` disables pruning.
 - The **Findings** section includes detector findings, verified LLM claims and rule-based deterministic claims, each with category, sensitivity, claim text, evidence quote, extraction method, verification status and source ID.
 - The **Remediation** section lists privacy-exposure tracker items (sensitive findings in full-scope sessions). Commands:
 
@@ -347,7 +370,7 @@ osint-scraper identity reject <link-id> --reason "different person"
 - Markdown and JSON exports are **redacted by default**. `--include-sensitive` only takes effect for full-scope sessions.
 - Export files are written with `0600` permissions.
 - `sessions delete` removes the session's database rows, identity links and any evidence blobs no longer referenced anywhere.
-- JSON reports use the versioned `report-v1` schema; claim fields, `identity` (links/clusters) and `verification` (contradictions) are part of the schema.
+- JSON reports use the versioned `report-v1` schema; claim fields, `identity` (links/clusters), `verification` (contradictions + `claim_summary`), `methodology`, `coverage` and `privacy_exposure` are part of the schema.
 
 Other commands:
 
@@ -365,28 +388,33 @@ CLI → session + consent record → query planner (deterministic)
     → bounded concurrent page workers (per-host politeness locks)
     → policy-bound fetch (robots.txt, SSRF guard, limits)
     → readable-text extraction; if policy-allowed but thin/unsupported → optional TinyFetch fallback
-    → sensitive detection → consent gate/redaction
-    → SHA-256 content-addressed blob store + SQLite records
+    → credential-like spans redacted (always) → sensitive detection → consent gate/redaction
+    → near-duplicate check (SimHash) → SHA-256 content-addressed blob store + SQLite records
     → claims: LLM extraction (same retry/breaker) OR deterministic sentence patterns in no-LLM mode
+      (near-duplicate sources are kept as evidence but skip findings/claims)
     → exact-quote verification → findings
     → identity link proposals (never auto-confirmed) + human review queue
     → cross-source verification: single_source / corroborated / conflicting + contradictions
     → remediation items for sensitive findings (draft + guidance + status tracker)
+    → raw-snapshot TTL pruning
     → soft cost-cap checks + local call ledger throughout
-    → terminal / Markdown / JSON report
+    → terminal / Markdown / JSON report (with methodology, coverage gaps, claim and exposure summaries)
 ```
 
 - **QUICK / STANDARD / DEEP** presets control query, page and time limits. Defaults are 10 queries / 25 pages / 5 minutes, 40 / 100 / 15 minutes, and 120 / 300 / 30 minutes. Users can change them in `config.toml`.
 - **Claim modes:** selecting `--llm-provider` uses LLM claim extraction (with exact-quote verification). In deterministic no-LLM mode, conservative rule-based patterns extract explicit claims such as `works at`, `joined`, `founded in`, `headquartered in`, `acquired`, role-of statements and `published`. The full sentence is stored as the quote with exact offsets; sentences containing redaction markers are rejected.
 - **Identity links:** after extraction, source pairs are scored with transparent signals (`author_matches_target`, `same_author`, `same_domain`, `context_match`, `title_mention`, `target_domain_anchor`, `handle_in_urls`). Pairs reaching at least the weak threshold are stored as `proposed` links; name-only mentions are never enough, and pairs whose only signals are `same_domain` + `title_mention` (different pages on the same publisher site) are not proposed — a link needs at least one stronger identity signal. Only `identity confirm` forms clusters; `identity reject` or re-review recalculates them, and decisions are audited.
 - When a limit (including a cost cap) is reached the run ends gracefully as `partial` and the report says so.
-- Lead expansion from discovered identifiers, optional Playwright extraction, archive export and extra remediation playbooks are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md). Successful TinyFetch fallback calls are logged/costed when pricing is configured; failed fallback attempts are not logged in `provider_calls` and pricing still has to be configured by the user (no vendor prices are hardcoded).
+- Near-duplicate detection compares the readable text of pages extracted in the same session; the first page is processed normally and later similar pages are recorded with `status = duplicate` and a reason naming the earlier source and similarity. Duplicate pages still have redacted evidence stored and still respect consent/raw-snapshot rules, but they do not create duplicate sensitive findings, remediation items or claims.
+- Lead expansion from discovered identifiers, optional Playwright extraction, screenshots and extra remediation playbooks are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md). Failed TinyFetch attempts are logged in `provider_calls` and excluded from cost (only successful calls are costed); TinyFish pricing still has to be configured by the user (no vendor prices are hardcoded; `per_call_usd = 0.0` is valid for the free allowance).
 
 ## Data and privacy
 
 - Default locations follow XDG: `~/.config/osint-scraper/` for config and `~/.local/share/osint-scraper/` for the SQLite database, evidence blobs and logs. Set `OSINT_SCRAPER_HOME` to keep everything under one directory.
 - Directories are created with `0700` permissions; config, database, logs, blobs and exports use `0600`.
 - No telemetry, no cloud storage requirement, no automatic report sharing. Outbound network traffic only goes to configured providers (including the selected external LLM, if any) and the public pages being researched.
+- Reports, Markdown/JSON exports and evidence archives are redacted by default; `--include-sensitive` only works for full-scope sessions and is still an explicit per-export opt-in. Archive files are written `0600` and carry a SHA-256 manifest verifiable with `sessions verify-archive`.
+- Raw HTML snapshots (optional, full scope only) are removed after `reporting.snapshot_ttl_days` (default 30); extracted-text evidence is kept until you delete the session.
 - The SQLite database is not encrypted at rest. Use full-disk encryption for sensitive local archives; see [docs/threat-model.md](docs/threat-model.md).
 
 ## Documentation
@@ -406,12 +434,14 @@ CLI → session + consent record → query planner (deterministic)
 
 ```bash
 uv sync --extra dev
-uv run ruff check src tests
+uv run ruff check src tests scripts
 uv run mypy src
 uv run pytest
+uv run pip-audit
+uv run python scripts/check_licenses.py
 ```
 
-Tests never make live network requests: provider calls use `httpx.MockTransport`, DNS uses a fake resolver, LLM tests use an in-memory fake provider, and the research engine is exercised end-to-end with a deterministic mock search provider and local HTML fixtures.
+Tests (315) never make live network requests: provider calls use `httpx.MockTransport`, DNS uses a fake resolver, LLM tests use an in-memory fake provider, and the research engine is exercised end-to-end with a deterministic mock search provider and local HTML fixtures. Property-based tests use Hypothesis; prompt-injection fixtures cover the LLM claim extractor; CI runs lint, mypy, pytest on Python 3.12 and 3.13, `pip-audit` and the dependency licence check (allowlist in `scripts/check_licenses.py`).
 
 ## Licence
 

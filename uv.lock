@@ -1081,14 +1081,10 @@ dependencies = [
 dev = [
     { name = "hypothesis" },
     { name = "mypy" },
+    { name = "pip-audit" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pip-audit" },
 ]
 
 [package.metadata]
@@ -1098,6 +1094,7 @@ requires-dist = [
     { name = "keyring", specifier = ">=25.2" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11" },
     { name = "phonenumbers", specifier = ">=8.13" },
+    { name = "pip-audit", marker = "extra == 'dev'", specifier = ">=2.7" },
     { name = "platformdirs", specifier = ">=4.2" },
     { name = "protego", specifier = ">=0.3.1" },
     { name = "pydantic", specifier = ">=2.8" },
@@ -1113,9 +1110,6 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12.5" },
 ]
 provides-extras = ["dev"]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pip-audit", specifier = ">=2.7" }]
 
 [[package]]
 name = "packageurl-python"

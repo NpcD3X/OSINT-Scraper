@@ -75,6 +75,9 @@ search_fallback = []
 # Only used by the TinyFetch extraction fallback (when TinyFetch is ready); set 0 to
 # fall back for every allowed direct page, or very large to effectively disable fallback.
 extraction_fallback_min_chars = 200
+# Near-duplicate pages (SimHash similarity; 0 disables) and minimum text length to compare.
+near_duplicate_threshold = 0.92
+near_duplicate_min_chars = 200
 
 [research.retry]
 max_attempts = 3
@@ -174,6 +177,7 @@ Signal weights are summed and capped at 1.0; the score, level and signal details
   - Only `rate_limited` and `transient` provider errors are retried. Auth, quota, bad-response, policy and configuration errors are not retried. Quota includes OpenRouter HTTP 402.
   - `circuit_failure_threshold` (default 5) consecutive retryable failures open a per-provider circuit for that run; while open, calls fail fast without contacting the provider. After `circuit_cooldown_seconds` (default 60), one half-open trial is allowed; success closes the circuit, failure reopens it.
   - Every failed attempt is logged as a failed `provider_calls` row; successful calls log `ok` with latency, units and estimated cost. A later fallback search provider success updates the query's `provider`.
+- `research.near_duplicate_threshold` (default `0.92`, range 0–1; `0` disables) and `research.near_duplicate_min_chars` (default `200`): after extraction, a 64-bit SimHash fingerprint of the readable text is compared with earlier extracted pages in the same run. At or above the threshold (and at/above the minimum length), the page is stored with source status `duplicate` and skipped for sensitive findings, remediation items and claims; evidence text is still stored redacted per scope. Duplicates are heuristic and may catch boilerplate-only variants or miss heavily rewritten copies. `sources_duplicate` is reported in the summary/coverage.
 - `research.http.*` applies to every direct page fetch and to `robots.txt` requests. Lowering `max_response_bytes` protects memory; `per_host_delay_seconds` is a politeness floor (a larger `Crawl-delay` from `robots.txt` wins). `respect_robots` exists for development/tests only and is not exposed as a CLI bypass flag.
 - When a query/page/time/cost cap is reached the run ends as `partial`; whatever was collected is kept and reported.
 
@@ -185,8 +189,8 @@ Pricing fields:
 
 | Field | Applies to | Meaning |
 | --- | --- | --- |
-| `per_call_usd` | search, LLM | Fixed cost per successful call. |
-| `per_unit_usd` | search, LLM | Cost per reported unit: returned hits for search; total tokens for an LLM when token-specific rates are not usable. |
+| `per_call_usd` | search, extraction (TinyFetch), LLM | Fixed cost per successful call. |
+| `per_unit_usd` | search, extraction (TinyFetch), LLM | Cost per reported unit: returned hits for search; `1` per extracted URL for TinyFetch (so `per_unit_usd` behaves per-call); total tokens for an LLM when token-specific rates are not usable. |
 | `input_per_million_usd` | LLM | Cost per million input/prompt tokens (needs `output_per_million_usd` and prompt/completion token counts). |
 | `output_per_million_usd` | LLM | Cost per million output/completion tokens. |
 
@@ -201,6 +205,14 @@ monthly_usd = 20.0
 per_call_usd = 0.005          # example only
 # per_unit_usd = 0.0
 
+[providers.tinysearch.pricing]
+per_call_usd = 0.0            # example: TinyFish free-plan allowance (set your own rate)
+# per_unit_usd = 0.0
+
+[providers.tinyfetch.pricing]
+per_call_usd = 0.0            # example: TinyFish free-plan allowance (set your own rate)
+# per_unit_usd = 0.0
+
 [providers.openrouter.pricing]
 input_per_million_usd = 0.50  # example only
 output_per_million_usd = 1.50 # example only
@@ -208,13 +220,15 @@ output_per_million_usd = 1.50 # example only
 # per_unit_usd = 0.000001     # flat per-token fallback
 ```
 
+`per_call_usd = 0.0` is a valid user choice when you rely on TinyFish's free Hobby allowance; it is not a vendor price baked into the tool. If you are on a paid plan, set a non-zero rate (or leave it unset and accept cost-unknown warnings for TinyFetch).
+
 How caps behave:
 
 - `monthly_usd` is checked against the sum of `provider_calls.cost_usd` for the current UTC calendar month (all sessions). The effective per-run cap is `min(per_run_usd, monthly_usd - spent_this_month)` (or whichever single cap is set). If the monthly cap is already exhausted, no search queries are scheduled and the session is recorded as `partial`.
 - Caps are **soft at the call boundary**: once recorded known spend reaches the cap, no new search queries are scheduled and LLM extraction is skipped for remaining pages (`llm_skipped_budget`). Because pages run concurrently, calls already in flight can take recorded spend slightly above the cap.
-- If a cap is configured but pricing is missing/insufficient for a provider that will be used (for example Tavily has no `per_call_usd`/`per_unit_usd`, or OpenRouter has no rate), its calls are recorded with `cost_usd = null` and counted in `cost_unknown_calls`; the summary and report print a **cost warning** explaining that the cap cannot stop those calls. `per_call_usd = 0.0` counts as configured (used for local Ollama by default).
+- If a cap is configured but pricing is missing/insufficient for a provider that will be used — active search providers, the selected LLM (if any), or a ready `tinyfetch` extraction fallback — its calls are recorded with `cost_usd = null` and counted in `cost_unknown_calls`; the summary and report print a **cost warning** explaining that the cap cannot stop those calls. The TinyFetch warning suggests `[providers.tinyfetch.pricing] per_call_usd = 0.0` if you rely on the free allowance. `per_call_usd = 0.0` counts as configured (used for local Ollama and direct HTTP by default).
 - Provider pricing is not enforced by providers; it is local estimation. Always verify actual charges with your provider.
-- The ledger covers search (TinySearch/Tavily), LLM and successful TinyFetch extraction-fallback calls. TinyFetch calls record `units = 1` and cost from `[providers.tinyfetch.pricing]` (`per_call_usd` and/or `per_unit_usd`) in `provider_calls` (`kind = "extraction"`). Failed TinyFetch attempts are not logged in `provider_calls`; TinyFish only counts billed units for successful calls. The pre-run cost warning does not yet know whether TinyFetch will be used, so a successful TinyFetch call with missing pricing increments `cost_unknown_calls` (configure TinyFish pricing if you want caps to cover it; `per_call_usd = 0.0` is valid while you rely on the free allowance).
+- The ledger covers search (TinySearch/Tavily), LLM and TinyFetch extraction-fallback calls. Successful TinyFetch calls record `units = 1` and cost from `[providers.tinyfetch.pricing]` (`per_call_usd` and/or `per_unit_usd`) in `provider_calls` (`kind = "extraction"`). Every failed TinyFetch attempt (including retries) is also logged in `provider_calls` with `status = "failed"`, attempt number, latency and error, and `cost_usd = null`; TinyFish only counts billed units for successful calls. The pre-run cost warning can now name TinyFetch because the extraction router exposes its fallback provider name, but it cannot know in advance whether any page will need the fallback; a successful TinyFetch call with missing pricing still increments `cost_unknown_calls` (configure TinyFish pricing if you want caps to cover it). In-flight TinyFetch calls are not cancelled mid-call when the cap is reached.
 - `llm_skipped_budget`, `cost_usd`, `max_cost_usd`, `cost_unknown_calls`, `cost_limit_reached` and `cost_warnings` appear in the session summary (terminal, Markdown notes and JSON).
 - TinyFish note: the free Hobby allowance is generous for TinySearch/TinyFetch but requests have higher latency (~3–5s per search observed); TinySearch and TinyFetch share one `TINYFISH_API_KEY`.
 
@@ -222,7 +236,7 @@ How caps behave:
 
 - `reporting.redact_sensitive_exports = true` (default): Markdown/JSON exports redact sensitive findings unless the user explicitly passes `--include-sensitive` for a full-scope session. The setting documents the default; the CLI flag is the per-export opt-in.
 - `reporting.include_raw_snapshots = false` (default): raw HTML is never persisted unless this is `true` **and** the session has full sensitive scope.
-- `reporting.snapshot_ttl_days`: reserved for the planned retention cleanup. No automatic TTL cleanup runs in v0.1; use `sessions delete`.
+- `reporting.snapshot_ttl_days` (default `30`, range 0–3650): raw HTML snapshot retention. At the end of each research run (and via `sessions prune-snapshots [--days N] [--dry-run]`), sources whose `fetched_at`/`created_at` is older than this many days have `raw_hash` cleared; raw blobs are deleted only when no source still references them, and a `raw_snapshots_pruned` audit event is written. Extracted-text blobs are never pruned by this TTL. `0` disables pruning; `sessions delete` remains the way to remove a whole session.
 
 ## Environment variables
 
