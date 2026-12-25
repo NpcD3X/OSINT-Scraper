@@ -23,7 +23,7 @@ These are conditions of acceptable use; they are not restrictions the tool can f
 
 ## Legal context
 
-Depending on where you are and who the subject is, laws such as the EU General Data Protection Regulation (GDPR), South Africa's Protection of Personal Information Act (POPIA), and other privacy, data-protection, computer-misuse and defamation laws may apply. Public availability of information does not by itself establish a lawful basis to collect, process, combine, store or publish it, and it does not override website terms of service.
+Depending on where you are and who the subject is, laws such as the EU General Data Protection Regulation (GDPR), the UK GDPR, California's CCPA/CPRA, Canada's PIPEDA, Brazil's LGPD, Australia's Privacy Act, and other privacy, data-protection, computer-misuse and defamation laws may apply. Public availability of information does not by itself establish a lawful basis to collect, process, combine, store or publish it, and it does not override website terms of service.
 
 You are responsible for:
 

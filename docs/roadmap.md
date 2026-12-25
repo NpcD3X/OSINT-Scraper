@@ -31,15 +31,17 @@ Implemented:
 - Deterministic query families, sensitive-query gating, canonical URL dedupe.
 - Per-run budgets (queries, pages, seconds), resumable-ready schema, session/consent/query/source/provider-call/audit persistence.
 - Graceful `partial` and `failed` statuses; blocked/failed sources reported.
+- **Concurrent fetching** bounded by `research.concurrency` with per-host politeness locks inside `SafeFetcher` (see [ADR 0005](adr/0005-resilience-and-cost-controls.md)).
+- **Retry with exponential backoff + jitter** for `transient`/`rate_limited` provider errors, `Retry-After` support (seconds/HTTP-date), and **per-provider circuit breaker** (threshold + cooldown + half-open trial). Failed attempts logged in `provider_calls`.
+- **Search provider fallback chain** via `research.search_fallback` (engine + CLI build/close fallbacks; tested with scripted providers). Only Tavily has a live search adapter today, so a meaningful live chain needs another search adapter.
+- **Cost ledger + budget caps:** user-configured `[providers.<name>.pricing]` (no hardcoded vendor prices); estimated `cost_usd` per successful call; `research.budget.per_run_usd` and monthly UTC spend cap enforced softly at call boundaries; unknown-pricing calls counted and warned; token/hit units recorded; summary fields and report cost warnings. See [ADR 0005](adr/0005-resilience-and-cost-controls.md).
 
 Next:
-- Concurrent fetching bounded by `research.concurrency` with per-host locks (currently sequential).
-- Retry with exponential backoff + jitter for `transient`/`rate_limited` provider errors; circuit breaker; provider fallback chain.
-- Cost ledger: per-provider price table, `cost_usd` and unit accounting, `budget.monthly_usd` / `per_run_usd` enforcement and warnings.
-- Provider fallback: TinyFish extraction adapter after API verification; additional search adapters; optional Playwright extra for JS pages (still policy-bound).
+- Additional search adapters (to make live fallback chains meaningful) and TinyFish extraction adapter after API verification; optional Playwright extra for JS pages (still policy-bound).
 - Near-duplicate detection (simhash/minhash), lead expansion with explicit round/round-budget caps, search-result caching.
 - Evidence archive export (ZIP + manifest hashes) and a `verify` command.
 - Raw-snapshot TTL cleanup and retention.
+- Provider pricing auto-update/import helpers (currently user-configured rates only).
 
 ## Phase 4 — Intelligence and verification (in progress)
 
@@ -67,9 +69,9 @@ Implemented:
 Next:
 - Richer report sections (methodology, coverage gaps, contradictions, unverified claims, privacy exposures).
 - Evidence archive (ZIP with manifest) and optional screenshot capture.
-- Remediation module: exposure register; status lifecycle `identified → draft_ready → submitted → acknowledged → recheck_due → verified_removed | still_public | cannot_verify`; GDPR/POPIA request templates; extensible playbook catalog; draft-only requests (no automated sending); `recheck` command that refetches under the same policy and compares hashes. Never mark removed on submission alone.
+- Remediation module: exposure register; status lifecycle `identified → draft_ready → submitted → acknowledged → recheck_due → verified_removed | still_public | cannot_verify`; request templates for the GDPR and other privacy laws; extensible playbook catalog; draft-only requests (no automated sending); `recheck` command that refetches under the same policy and compares hashes. Never mark removed on submission alone.
 
 ## Phase 6 — Testing and hardening (ongoing)
 
-- Already: 181 tests covering policy matrix, config, secrets/redaction, storage/migrations, netguard, fetcher (robots, redirects, SSRF, limits), provider adapters, PII redaction, claim parsing/verification, LLM egress gating, runner end-to-end, CLI end-to-end including LLM claims and guided flows.
+- Already: 219 tests covering policy matrix, config, secrets/redaction, storage/migrations/monthly spend, netguard, fetcher (robots, redirects, SSRF, limits), provider adapters (incl. Retry-After), PII redaction, claim parsing/verification, LLM egress gating, retry/backoff/circuit breaker, search fallback, bounded concurrency, cost ledger/caps/warnings, runner end-to-end, CLI end-to-end including LLM claims, search fallback and guided flows.
 - Next: property-based tests (Hypothesis) for canonicalisation/redaction, prompt-injection fixture tests for LLM extraction, more CLI negative paths, optional live smoke tests behind an explicit marker (never in default CI), `pip-audit`, release checklist, docs for troubleshooting, optional SQLCipher at-rest encryption evaluation, DNS-pinning improvement for the SSRF guard.

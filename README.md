@@ -8,7 +8,7 @@ OSINT-Scraper searches public information about a target (person, company, usern
 
 > **Status: 0.1.0 alpha.** This is an early working slice. See [What works today](#what-works-today) for exactly what is implemented and what is still planned.
 
-> **Responsible use.** OSINT-Scraper is for lawful, legitimate research and personal digital-footprint audits. It only accesses public pages; it respects `robots.txt`, rate limits and access controls, and will not bypass logins, CAPTCHAs, paywalls or other technical restrictions. It does not ingest breached or stolen data and has no automated-contact features. You are responsible for complying with applicable law (for example GDPR/POPIA) and website terms. Read [DISCLAIMER.md](DISCLAIMER.md) before use.
+> **Responsible use.** OSINT-Scraper is for lawful, legitimate research and personal digital-footprint audits. It only accesses public pages; it respects `robots.txt`, rate limits and access controls, and will not bypass logins, CAPTCHAs, paywalls or other technical restrictions. It does not ingest breached or stolen data and has no automated-contact features. You are responsible for complying with applicable law (for example the GDPR or other applicable privacy and data-protection laws) and website terms. Read [DISCLAIMER.md](DISCLAIMER.md) before use.
 
 ## What works today
 
@@ -22,7 +22,10 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Optional LLM claim extraction with strict JSON schema, exact-quote verification and external-LLM egress gating | Implemented |
 | Deterministic-only mode (no LLM required) | Implemented |
 | Query planning (deterministic families, sensitive-query gating) | Implemented |
-| Per-run budgets: queries, pages, elapsed time | Implemented |
+| Per-run budgets: queries, pages, elapsed time, soft cost caps | Implemented |
+| Retries with exponential backoff + jitter, `Retry-After`, per-provider circuit breaker | Implemented |
+| Search provider fallback chain (`research.search_fallback`) | Implemented (live chain needs more search adapters; Tavily is the only live search adapter today) |
+| Bounded concurrent page fetching (`research.concurrency`) with per-host politeness locks | Implemented |
 | Deduplication (canonical URLs) + content-addressed evidence blobs | Implemented |
 | Policy-bound fetcher: robots.txt, SSRF guard, redirect re-validation, size/content-type limits, per-host delay | Implemented |
 | SQLite session history + append-only audit events | Implemented |
@@ -30,7 +33,7 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Reports: terminal, Markdown, JSON, redaction controls | Implemented |
 | Session deletion including unreferenced evidence blobs | Implemented |
 | Output validation: ruff, mypy, pytest suite, CI | Implemented |
-| Cost ledger + budget caps | Partial: call logs and token counts exist; price table/caps not enforced yet |
+| Cost ledger + soft budget caps (`per_run_usd`/`monthly_usd`, user-configured pricing, warnings) | Implemented (soft caps; no hardcoded vendor prices) |
 | Source reliability scoring, corroboration, contradictions | Planned (Phase 4) |
 | Identity resolution and review queue | Planned (Phase 4) |
 | Rule-based deterministic claim patterns | Planned (Phase 4) |
@@ -173,7 +176,8 @@ rm -rf ~/.config/osint-scraper ~/.local/share/osint-scraper
 - **`Python 3.12 or newer is required`** — install a newer Python (for `uv`, run `uv python install 3.12`) and reinstall the tool.
 - **No claims are extracted** — claim extraction is opt-in: pass `--llm-provider ollama` (local) or `--llm-provider openrouter` (external), or choose an LLM in the guided flow after configuring a model. Without an LLM the tool still runs deterministically and saves sources/sensitive findings.
 - **External LLM claims are skipped in a full-scope session** — when sensitive discovery is enabled for a self/authorised personal audit, no page text is sent to an external LLM unless you explicitly pass `--external-ai-sensitive-consent` (or answer yes in the guided flow). Use local Ollama or grant consent for that session if appropriate.
-- **`status: partial`** — a configured query/page/time budget was reached or a query failed. Results collected so far are saved and reported.
+- **`Cost warning: pricing is not set`** — you configured a cost cap but did not set rates for an active provider. Add `[providers.<name>.pricing]` rates (see [Cost caps and budgets](#cost-caps-and-budgets)); until then those calls are recorded as cost-unknown and the cap cannot stop them.
+- **`status: partial`** — a configured query/page/time/cost budget was reached or a recoverable query failure occurred. Results collected so far are saved and reported.
 - **Inspect paths** — run `osint-scraper config path` and `osint-scraper config show` (the latter never shows secrets).
 
 ## Configure providers
@@ -259,6 +263,35 @@ How claims are handled:
 - **Egress rule:** when no/limited sensitive consent is given, the stored text is already redacted before any LLM sees it. For a full-scope session, **all** pages are skipped for external LLM providers unless `--external-ai-sensitive-consent` is granted, because raw stored text may contain sensitive values even if a detector missed them. Local Ollama is never blocked by this external-egress rule but still obeys the session's consent scope.
 - Claim categories exclude `sensitive_personal`; sensitive data is handled separately by detectors.
 
+### Cost caps and budgets
+
+Costs are estimated **locally from rates you configure** — no vendor prices are hardcoded. Add pricing to `config.toml` (paths: `osint-scraper config path`) and optional caps:
+
+```toml
+[budget]
+per_run_usd = 2.0
+monthly_usd = 20.0
+
+[providers.tavily.pricing]
+per_call_usd = 0.005          # example only — use your provider's current price
+# per_unit_usd = 0.0          # optional: per returned search hit
+
+[providers.openrouter.pricing]
+input_per_million_usd = 0.50  # example only
+output_per_million_usd = 1.50 # example only
+```
+
+- Each successful search/LLM call records estimated `cost_usd` plus units (hits or tokens) in the local call ledger; failed attempts record no cost.
+- `per_run_usd` and `monthly_usd` (current UTC calendar month) are **soft caps**: once recorded known spend reaches the effective cap, no new search queries are scheduled and LLM extraction is skipped for remaining pages (`llm_skipped_budget`). Calls already in flight can overshoot slightly; local Ollama defaults to `per_call_usd = 0.0`.
+- If a cap is configured without pricing for an active provider, calls are marked cost-unknown (`cost_unknown_calls`) and the report prints a cost warning. A cap configured without pricing is advisory only.
+- Full details and formulas: [docs/configuration.md](docs/configuration.md#cost-ledger-and-budget-caps).
+
+### Resilience and concurrency
+
+- **Retries:** transient/rate-limited search and LLM errors are retried up to 3 attempts (configurable via `[research.retry]`) with exponential backoff + jitter and `Retry-After` support; auth/quota/bad-response errors are not retried. Every failed attempt is logged in `provider_calls`.
+- **Circuit breaker:** after repeated retryable failures a provider's circuit opens for the run and calls fail fast; after a cooldown one half-open trial is allowed. Search falls back to providers listed in `research.search_fallback` (currently only Tavily has a live adapter).
+- **Concurrency:** unique pages for a query are processed by up to `research.concurrency` tasks (default 4); same-host requests still wait for the per-host politeness delay. Budgets and dedupe happen before scheduling.
+
 ### Sensitive-data policy
 
 Consent is session-specific, recorded in the database and included in reports.
@@ -302,17 +335,19 @@ osint-scraper config path     # config/data locations
 
 ```
 CLI → session + consent record → query planner (deterministic)
-    → search adapter (Tavily) → canonical URL dedupe
+    → search adapter + retries/backoff/circuit breaker/fallback → canonical URL dedupe
+    → bounded concurrent page workers (per-host politeness locks)
     → policy-bound fetch (robots.txt, SSRF guard, limits)
     → readable-text extraction → sensitive detection → consent gate/redaction
     → SHA-256 content-addressed blob store + SQLite records
-    → optional LLM claim extraction → exact-quote verification → findings
+    → optional LLM claim extraction (same retry/breaker) → exact-quote verification → findings
+    → soft cost-cap checks + local call ledger throughout
     → terminal / Markdown / JSON report
 ```
 
 - **QUICK / STANDARD / DEEP** presets control query, page and time limits. Defaults are 10 queries / 25 pages / 5 minutes, 40 / 100 / 15 minutes, and 120 / 300 / 30 minutes. Users can change them in `config.toml`.
-- When a limit is reached the run ends gracefully as `partial` and the report says so.
-- Lead expansion from discovered identifiers, identity matching, corroboration, contradictions and remediation are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md).
+- When a limit (including a cost cap) is reached the run ends gracefully as `partial` and the report says so.
+- Lead expansion from discovered identifiers, identity matching, corroboration, contradictions, TinyFish/Playwright extraction and remediation are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md).
 
 ## Data and privacy
 

@@ -35,7 +35,8 @@ Python 3.12+ is required. Tests must not make live network requests; use `httpx.
   uv run mypy src
   uv run pytest
   ```
-- 180 tests exist at the time of writing; keep them fast and deterministic. Provider tests use mock transports or `FakeLLMProvider`; no live API calls or real keys.
+- 219 tests exist at the time of writing; keep them fast and deterministic. Provider tests use mock transports or `FakeLLMProvider`; retry tests inject a fake sleep/rng (no real waiting); no live API calls or real keys.
+- Cost/retry/fallback changes must be tested with scripted providers: retries only for `rate_limited`/`transient`, no retry for auth/quota/bad-response, failed attempts logged, breaker state transitions, fallbacks never bypassing the policy gate, and cost caps/warnings covered.
 
 ## Installation documentation
 

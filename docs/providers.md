@@ -35,7 +35,8 @@ LLM providers are now wired into the research pipeline for **optional** claim ex
 - **Model:** required. Set with `providers set-model openrouter <model>` (config field `providers.openrouter.model`).
 - **Endpoint:** `POST {base_url}/chat/completions` (default base `https://openrouter.ai/api/v1`), OpenAI-compatible messages, optional `response_format` JSON schema when `json_schema` is supplied, `temperature` default 0.0. The key is sent as `Authorization: Bearer ...`.
 - **Health check:** `GET {base_url}/key` (does not spend tokens).
-- **Usage:** token counts from the response are persisted as `provider_calls.units` (total tokens) with latency; pricing/cost caps are not yet computed.
+- **Usage and cost:** token counts from the response are persisted as `provider_calls.units` (total tokens) with latency. If you configure `[providers.openrouter.pricing]` (input/output per million tokens, or per-call/per-unit rates), estimated `cost_usd` is recorded and counted toward optional budget caps. No OpenRouter prices are hardcoded.
+- **Error mapping:** 401/403 auth (not retried), 402 insufficient credits -> quota (not retried), 429 rate limit -> retried with backoff/`Retry-After`, 5xx/408 -> retried, other 4xx -> rejected (not retried).
 - **Sensitive egress:** in a full-scope session, **all** pages are **skipped** for OpenRouter unless the user granted `--external-ai-sensitive-consent` (or answered yes in the guided flow) for that session. Outside full scope the stored text is already redacted before it can be sent.
 
 ### Ollama — local LLM
@@ -45,7 +46,7 @@ LLM providers are now wired into the research pipeline for **optional** claim ex
 - **Endpoint:** `POST {base_url}/api/chat`, `stream: false`, `options.temperature`; JSON schema is passed as the `format` field.
 - **Health check:** `GET {base_url}/api/tags`, and verifies the configured model is installed when one is set.
 - **Sensitive handling:** local providers are not blocked by the external-LLM egress rule, because text stays on the machine. The session's consent scope still governs what is stored and reported.
-- **Usage:** prompt/eval token counts are persisted as `provider_calls.units` when reported.
+- **Usage and cost:** prompt/eval token counts are persisted as `provider_calls.units` when reported. Default pricing is `per_call_usd = 0.0` (local); configure `[providers.ollama.pricing]` if you point it at a paid/remote host.
 
 ### LLM claim extraction contract
 
@@ -56,6 +57,16 @@ The claim prompt, JSON schema, parser and verifier live in `extraction/claims.py
 - Claim categories exclude `sensitive_personal`; sensitive personal data is handled by detectors under the consent scope.
 - Provider errors and invalid payloads are recorded (counted in `llm_errors`, logged in `provider_calls`) and never abort the research run.
 - Limits: `llm.max_input_chars` (default 12,000 characters per page; text beyond that is not shown to the model) and `llm.max_claims_per_page` (default 25).
+
+## Retries, circuit breaker and search fallback
+
+Resilience is applied by the research runner around every search and LLM provider call, so adapters stay simple and every failed attempt is audited:
+
+- **Retry:** only `rate_limited` and `transient` errors are retried, up to `research.retry.max_attempts` (default 3). Delays use exponential backoff with jitter and honour `Retry-After` headers (seconds or HTTP-date), capped by `max_delay_seconds`. Auth, quota, bad-response, policy and circuit-open errors are never retried.
+- **Circuit breaker:** per provider, per run. After `circuit_failure_threshold` retryable failures the breaker opens; calls fail fast until `circuit_cooldown_seconds` elapse, then one half-open trial is allowed. Success closes the breaker; failure reopens it.
+- **Audit:** every failed attempt is a failed `provider_calls` row (provider, kind, latency, error). A successful call is an `ok` row with latency, units and estimated cost. Circuit-open rejections make no provider call and are recorded on the query error.
+- **Search fallback:** `research.search_fallback = ["name2", ...]` lists search providers tried when the primary fails (any `ProviderError`, including auth/quota/circuit-open). The successful provider is recorded on the query; fallbacks are built/closed by the CLI. **Only Tavily has a live search adapter today**, so a meaningful live fallback chain requires another search adapter; the chain is implemented and tested with scripted providers. LLM calls do not fall back to another LLM provider in this version.
+- **Costs:** each successful call's estimated cost is stored on `provider_calls.cost_usd` when pricing is configured; failed attempts have no cost. See [configuration.md](configuration.md#cost-ledger-and-budget-caps).
 
 ## Configuration and commands
 

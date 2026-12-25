@@ -33,8 +33,14 @@ base_url = "https://openrouter.ai/api/v1"
 enabled = true
 base_url = "http://localhost:11434"
 
+[providers.ollama.pricing]
+per_call_usd = 0.0
+
+[providers.http.pricing]
+per_call_usd = 0.0
+
 [budget]
-# Optional cost caps (not enforced yet in v0.1; intended for the cost ledger).
+# Optional cost caps; enforced against user-configured provider pricing.
 # monthly_usd = 20.0
 # per_run_usd = 2.0
 
@@ -45,6 +51,16 @@ max_claims_per_page = 25
 
 [research]
 concurrency = 4
+search_fallback = []
+
+[research.retry]
+max_attempts = 3
+base_delay_seconds = 1.0
+max_delay_seconds = 30.0
+jitter = 0.25
+circuit_failure_threshold = 5
+circuit_cooldown_seconds = 60.0
+
 # max_expansion_rounds and max_results_per_query live in each depth preset.
 
 [research.http]
@@ -90,6 +106,7 @@ snapshot_ttl_days = 30
 | `providers.<name>.model` | Required for LLM providers (`openrouter`, `ollama`). Set with `providers set-model`. |
 | `providers.<name>.base_url` | Override the API base URL (proxies, local servers, compatible APIs). |
 | `providers.<name>.options` | Free-form dictionary passed to an adapter. Tavily forwards `topic`, `days`, `include_domains`, `exclude_domains` and accepts `timeout_seconds`. |
+| `providers.<name>.pricing` | Optional local cost-estimation rates (`per_call_usd`, `per_unit_usd`, `input_per_million_usd`, `output_per_million_usd`). No vendor prices are hardcoded. |
 
 ## LLM settings
 
@@ -102,13 +119,60 @@ snapshot_ttl_days = 30
 
 LLM providers additionally require `providers.<name>.model` (set with `providers set-model`). LLM calls are opt-in per run; configuring a model does not send anything to a provider until you pass `--llm-provider` or select one in the guided flow. Token usage is recorded on `provider_calls` rows when the provider reports it.
 
-## Research settings and budgets
+## Research settings, concurrency, retries and fallback
 
-- `research.depth_presets.<quick|standard|deep>` control the per-run budget. `max_queries` and `max_pages` cap work; `max_seconds` caps elapsed wall-clock time; `max_results_per_query` caps hits taken per search query; `max_expansion_rounds` is reserved for the planned lead-expansion engine.
+- `research.depth_presets.<quick|standard|deep>` control the per-run work budget. `max_queries` and `max_pages` cap work; `max_seconds` caps elapsed wall-clock time; `max_results_per_query` caps hits taken per search query; `max_expansion_rounds` is reserved for the planned lead-expansion engine.
+- `research.concurrency` (default `4`, range 1–32) bounds how many page-extraction/claim tasks run at once. Same-host requests are still serialized by the fetcher's per-host delay lock; different hosts can be fetched in parallel.
+- `research.search_fallback` is an ordered list of extra search provider names tried when the primary search provider fails (after its own retries, or immediately for non-retryable errors/circuit-open). Today only `tavily` has a live search adapter, so a meaningful live fallback needs another search adapter; the chain is fully implemented and tested with mock providers.
+- `research.retry` controls provider-call resilience (search and LLM calls):
+  - `max_attempts` (default 3, 1–10): total attempts including the first. Set to 1 to disable retries.
+  - `base_delay_seconds` (default 1.0) and `max_delay_seconds` (default 30.0): exponential backoff `base * 2^(attempt-1)`, capped.
+  - `jitter` (default 0.25, fraction 0–1): each delay is multiplied by a random factor in `[1 - jitter, 1 + jitter]`.
+  - If the provider sends a `Retry-After` header (seconds or HTTP-date), the larger of backoff and `Retry-After` is used (still capped at `max_delay_seconds`).
+  - Only `rate_limited` and `transient` provider errors are retried. Auth, quota, bad-response, policy and configuration errors are not retried. Quota includes OpenRouter HTTP 402.
+  - `circuit_failure_threshold` (default 5) consecutive retryable failures open a per-provider circuit for that run; while open, calls fail fast without contacting the provider. After `circuit_cooldown_seconds` (default 60), one half-open trial is allowed; success closes the circuit, failure reopens it.
+  - Every failed attempt is logged as a failed `provider_calls` row; successful calls log `ok` with latency, units and estimated cost. A later fallback search provider success updates the query's `provider`.
 - `research.http.*` applies to every direct page fetch and to `robots.txt` requests. Lowering `max_response_bytes` protects memory; `per_host_delay_seconds` is a politeness floor (a larger `Crawl-delay` from `robots.txt` wins). `respect_robots` exists for development/tests only and is not exposed as a CLI bypass flag.
-- When a cap is reached the run ends as `partial`; whatever was collected is kept and reported.
-- `budget.monthly_usd` / `budget.per_run_usd` are optional user-configured cost ceilings. **v0.1 does not yet enforce cost caps or compute prices** — provider calls are logged with latency and units/token counts where available, but `cost_usd` is unset. Per-run query/page/time limits are enforced.
-- `budget` is user-side configuration: there is no hardcoded budget; users who do not set a cost cap still get query/page/time limits per run.
+- When a query/page/time/cost cap is reached the run ends as `partial`; whatever was collected is kept and reported.
+
+## Cost ledger and budget caps
+
+`budget.per_run_usd` and `budget.monthly_usd` are optional user-side ceilings. There is no hardcoded budget. The local ledger multiplies **user-configured** pricing from `[providers.<name>.pricing]`; prices are intentionally not baked into the tool because they change.
+
+Pricing fields:
+
+| Field | Applies to | Meaning |
+| --- | --- | --- |
+| `per_call_usd` | search, LLM | Fixed cost per successful call. |
+| `per_unit_usd` | search, LLM | Cost per reported unit: returned hits for search; total tokens for an LLM when token-specific rates are not usable. |
+| `input_per_million_usd` | LLM | Cost per million input/prompt tokens (needs `output_per_million_usd` and prompt/completion token counts). |
+| `output_per_million_usd` | LLM | Cost per million output/completion tokens. |
+
+Example (replace illustrative numbers with your provider's current prices):
+
+```toml
+[budget]
+per_run_usd = 2.0
+monthly_usd = 20.0
+
+[providers.tavily.pricing]
+per_call_usd = 0.005          # example only
+# per_unit_usd = 0.0
+
+[providers.openrouter.pricing]
+input_per_million_usd = 0.50  # example only
+output_per_million_usd = 1.50 # example only
+# per_call_usd = 0.0
+# per_unit_usd = 0.000001     # flat per-token fallback
+```
+
+How caps behave:
+
+- `monthly_usd` is checked against the sum of `provider_calls.cost_usd` for the current UTC calendar month (all sessions). The effective per-run cap is `min(per_run_usd, monthly_usd - spent_this_month)` (or whichever single cap is set). If the monthly cap is already exhausted, no search queries are scheduled and the session is recorded as `partial`.
+- Caps are **soft at the call boundary**: once recorded known spend reaches the cap, no new search queries are scheduled and LLM extraction is skipped for remaining pages (`llm_skipped_budget`). Because pages run concurrently, calls already in flight can take recorded spend slightly above the cap.
+- If a cap is configured but pricing is missing/insufficient for a provider that will be used (for example Tavily has no `per_call_usd`/`per_unit_usd`, or OpenRouter has no rate), its calls are recorded with `cost_usd = null` and counted in `cost_unknown_calls`; the summary and report print a **cost warning** explaining that the cap cannot stop those calls. `per_call_usd = 0.0` counts as configured (used for local Ollama by default).
+- Provider pricing is not enforced by providers; it is local estimation. Always verify actual charges with your provider.
+- `llm_skipped_budget`, `cost_usd`, `max_cost_usd`, `cost_unknown_calls`, `cost_limit_reached` and `cost_warnings` appear in the session summary (terminal, Markdown notes and JSON).
 
 ## Reporting and retention settings
 

@@ -21,5 +21,5 @@ The project wants LLM-assisted intelligence (Phase 4 of the roadmap) without tur
 - The default experience remains deterministic and works with no LLM; enabling an LLM requires explicit configuration and selection per run.
 - Hallucinated quotes cannot enter findings, but a real quote can still be cherry-picked or misrepresented by the model; claims are evidence-linked leads, not verified facts. Corroboration, contradiction detection and identity review remain future work.
 - Sensitive-data redaction before external LLM use outside full scope depends on the v0.1 email/phone detectors; full scope avoids that reliance for external providers by requiring consent for the whole session.
-- Larger `max_input_chars` or `max_claims_per_page` values trade cost/latency for coverage; per-provider pricing and cost caps are still planned.
+- Larger `max_input_chars` or `max_claims_per_page` values trade cost/latency for coverage; user-configured pricing, the local cost ledger and optional soft budget caps are described in [ADR 0005](0005-resilience-and-cost-controls.md).
 - The schema adds finding columns via migration 002 (schema version 2); older databases upgrade idempotently.

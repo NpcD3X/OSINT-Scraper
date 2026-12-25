@@ -76,9 +76,11 @@ src/osint_scraper/
 │   └── detectors/pii.py     email + international phone detection, redaction
 ├── extraction/
 │   └── claims.py            LLM claim prompt/schema, strict parser, exact-quote verifier
+├── costs.py                 user-priced call cost estimation (search/LLM), pricing checks
 ├── providers/
 │   ├── base.py              Protocols and DTOs
-│   ├── errors.py            typed provider errors
+│   ├── errors.py            typed provider errors (incl. retry_after, circuit-open)
+│   ├── resilience.py        Retry-After parser, exponential backoff+jitter, circuit breaker
 │   ├── registry.py          provider infos, status matrix, factories
 │   ├── search/{tavily,mock}.py
 │   ├── extract/http.py      DirectHttpExtractor
@@ -111,14 +113,16 @@ ResearchRunner
  ▼
 query planner (deterministic families; sensitive-query families only in full scope)
  │
- ▼  for each planned query while budget allows
-SearchProvider (Tavily)
- ├─ ProviderCallRow + QueryRow persisted
+ ▼  for each planned query while query/page/time/cost budget allows
+SearchProvider chain (primary + research.search_fallback)
+ ├─ retry transient/rate-limited errors (backoff + jitter, Retry-After), log attempts
+ ├─ per-provider circuit breaker; fallback to next search provider on failure
  ├─ provider error → failed query; auth/quota error → FAILED session
+ └─ QueryRow persisted, successful ProviderCallRow costed
  ▼
 SearchHit list → canonicalise URL → dedupe within session
- ▼  while page budget allows
-ExtractionProvider (Direct HTTP)
+ ▼  schedule unique hits while page budget allows (bounded by research.concurrency)
+ExtractionProvider (Direct HTTP) — per-page tasks
  ├─ SafeFetcher: validate URL → resolve & check public IP → robots.txt →
  │  per-host delay → GET (redirects revalidated and robots-checked) →
  │  content-type allowlist → size limit
@@ -134,16 +138,19 @@ BlobStore.put_text(stored_text) → SHA-256 digest; SourceRow text_hash
 (raw HTML blob only if include_raw_snapshots AND full scope)
  ▼
 optional LLM claim extraction (only if a run selected --llm-provider / guided choice)
+ ├─ cost cap reached → skip LLM for this page, count llm_skipped_budget
  ├─ external provider + full scope + no external-AI consent
  │    → skip this page for LLM, count llm_pages_skipped_egress
+ ├─ retry transient/rate-limited errors via same backoff + breaker policy
  ├─ LLMClaimExtractor: strict JSON schema; page text marked untrusted data
  ├─ parse claims → require exact quote in shown text → compute spans → dedupe
  ├─ store verified claims as FindingRow (extraction_method="llm", quote + spans)
  ├─ rejected claims counted; provider errors recorded, never abort the run
  └─ ProviderCallRow kind="llm" with latency + total tokens when reported
  ▼
-finish: status completed | partial (limit/query errors) | failed; audit event;
-summary (incl. claims_extracted, claims_rejected, llm_calls, llm_errors) + budget snapshot
+finish: status completed | partial (query/page/time/cost limit or query errors) | failed; audit event;
+summary (incl. claims_extracted, claims_rejected, llm_calls, llm_errors, cost_usd,
+cost_unknown_calls, cost_limit_reached, cost_warnings) + budget snapshot
  ▼
 reports: build_report → terminal (local full view when full scope) /
 Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
@@ -154,9 +161,11 @@ Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
 - **Query planning** (`engine/queries.py`): deterministic query families per target kind (`identity`, `professional`, `social`, `documents`, `news`, `contact`, `corporate_registry`, `business`, `regulatory`, `media`, `publications`). QUICK returns 4 queries, STANDARD 8, DEEP all generated queries. Contact-hunting additions for a person (`email`, `phone`, `address`, `contact`) are only generated in full sensitive scope.
 - **Budgets** (`engine/budget.py`): per-run caps on queries, fetched pages and elapsed seconds, plus `max_results_per_query` and `max_expansion_rounds` carried in the config. Hitting a cap ends the run gracefully with status `partial` and `hit_limit: true`.
 - **Deduplication:** canonical URLs (lower-case scheme/host, default port removal, fragment removal, tracking parameter removal, sorted query parameters) and content-addressed blobs. Near-duplicate content detection is planned.
-- **Provider error handling:** typed errors (`auth`, `quota`, `rate_limited`, `transient`, `bad_response`, `not_configured`, `unsupported`). Auth/quota search failures fail the session; other search errors mark the query failed and the session becomes `partial`. LLM provider errors/payload errors are counted in `llm_errors` and recorded as failed `provider_calls`, but never abort a run. Automatic retry with backoff and circuit breaking are planned.
+- **Provider error handling and resilience:** typed errors (`auth`, `quota`, `rate_limited`, `transient`, `bad_response`, `not_configured`, `unsupported`, `circuit_open`). Retryable errors (`rate_limited`, `transient`) are retried up to `research.retry.max_attempts` with exponential backoff + jitter, honouring `Retry-After` (seconds or HTTP-date) up to `max_delay_seconds`; every failed attempt is logged in `provider_calls`. Non-retryable errors are not retried. A per-provider, per-run circuit breaker opens after `circuit_failure_threshold` retryable failures, rejects calls fast while open, allows one half-open trial after `circuit_cooldown_seconds`, and closes on success or reopens on failure. Search calls try `research.search_fallback` providers in order after the primary fails (any `ProviderError`, including auth/quota/circuit-open); the successful provider is recorded on the query. LLM calls are not fallen back to another provider in this version. Auth/quota search failures that exhaust the chain fail the session; other final search errors mark the query failed and the session becomes `partial`. LLM provider/payload errors are counted in `llm_errors` and recorded as failed `provider_calls`, but never abort a run. See [ADR 0005](adr/0005-resilience-and-cost-controls.md).
+- **Concurrency:** for each query, its unique hits are scheduled as asyncio tasks bounded by `research.concurrency` (default 4) while fetch + extraction + claim extraction run. Budgets (page count, cost cap checks) are consumed in the main query loop before scheduling; same-host politeness is enforced inside `SafeFetcher` with per-origin locks and delay, so different hosts can fetch in parallel. Results are awaited per query via `asyncio.gather`; an unexpected task exception fails the session.
+- **Cost ledger and caps:** before a run, the effective cap is `min(budget.per_run_usd, budget.monthly_usd - spent_this_month_UTC)` (or the single configured cap). Per-call cost is estimated from user-configured `[providers.<name>.pricing]` and stored on each successful `provider_calls` row (`cost_usd` with latency/units/token counts); monthly spend sums current-month `provider_calls.cost_usd`. Once recorded spend reaches the cap, the query loop stops and LLM extraction is skipped for remaining pages (`llm_skipped_budget`); because page tasks can overlap, in-flight calls may overshoot slightly. Calls with missing pricing record `cost_usd=null`, increment `cost_unknown_calls`; if a cap is set, the summary carries `cost_warnings`. No vendor prices are hardcoded.
 - **LLM claim extraction** (`extraction/claims.py`): optional per run (`--llm-provider` or guided selection). Per page, up to `llm.max_input_chars` characters of stored text are sent with a strict JSON schema; the page is labelled untrusted data and the model has no tools. Every returned quote must be an exact substring of the shown text; accepted claims store the quote, span, category, subject/predicate/object, clamped confidence (0–1), `extraction_method="llm"` and `verification_status="directly_supported"`. Rejected claims and LLM failures are counted. See [ADR 0004](adr/0004-llm-claim-verification.md).
-- **Not yet implemented:** rule-based deterministic claim patterns, lead expansion, concurrent fetching (current loop is sequential), LLM query suggestions/identity assistance, retry policy, provider fallback chains, cost ledger/pricing caps, raw-snapshot retention cleanup.
+- **Not yet implemented:** rule-based deterministic claim patterns, lead expansion, LLM query suggestions/identity assistance, additional live search adapters (for meaningful fallback chains), TinyFish/Playwright extraction, near-duplicate detection, archive/ZIP export, raw-snapshot retention cleanup.
 
 ## 6. Provider integration strategy
 
@@ -164,7 +173,7 @@ Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
 - `ProviderInfo` declares `kind`, whether an API key is required, environment variable names, default base URL, whether a model is required, and whether data leaves the machine to a third-party API (`external_egress`).
 - `providers/registry.py` maps built-ins to status (`ready`, `disabled`, `missing_key`, `missing_model`) and builds adapters from non-secret config plus `SecretStore`.
 - All HTTP adapters accept an injected `httpx.AsyncBaseTransport`, which is how tests run without network access.
-- **Implemented:** Tavily search, direct HTTP extraction, OpenRouter chat completions (structured output support), Ollama chat (local) with health/status handling, mock search and in-memory fake LLM for tests. The research runner invokes the selected LLM provider via `LLMClaimExtractor`; selecting none keeps the run deterministic. **Planned:** TinyFish extraction (after verifying its current API), additional search APIs, Playwright extraction extra.
+- **Implemented:** Tavily search, direct HTTP extraction, OpenRouter chat completions (structured output support), Ollama chat (local) with health/status handling, mock search and in-memory fake LLM for tests. The research runner wraps search and LLM calls with retry/backoff, per-provider circuit breakers and (for search) a fallback chain from `research.search_fallback`; it invokes the selected LLM provider via `LLMClaimExtractor`; selecting none keeps the run deterministic. **Planned:** TinyFish extraction (after verifying its current API), additional search APIs, Playwright extraction extra.
 - See [providers.md](providers.md) for details and how to add an adapter.
 
 ## 7. Sensitive-data handling
@@ -200,7 +209,7 @@ The design is fixed even though the code is not written yet:
   - `queries` — planned query text, family, status, result count, error, timestamps.
   - `sources` — URL, canonical URL, domain, title/metadata, status, HTTP status, error, extraction provider, content type, text/raw blob hashes, byte size, redaction count, fetched timestamp; unique per `(session_id, canonical_url)`.
   - `findings` — category, sensitivity, text, `evidence_quote`, span offsets, confidence, verification status, `extraction_method` (`sensitive_detector`/`llm`), `claim_subject`, `claim_predicate`, `claim_object` (added by migration 002; schema version 2).
-  - `leads`, `provider_calls`, `audit_events` — provider calls record search and LLM latency, status, units/token counts and errors; leads/audit schema present for planned lead expansion and append-only audit.
+  - `leads`, `provider_calls`, `audit_events` — `provider_calls` record each failed/retried attempt and each successful search/LLM call with latency, status, units/token counts, estimated `cost_usd` (when priced) and error; monthly budget sums current-month `cost_usd`. Leads/audit schema present for planned lead expansion and append-only audit.
 - **Migrations:** schema version 2. Migration 001 creates the initial schema; migration 002 adds claim/evidence columns to `findings` idempotently (it inspects existing columns, so fresh databases and v1 databases both upgrade).
 - **Blobs:** SHA-256 of UTF-8 text as the digest, gzip-compressed, written atomically with `0600` in `0700` shard directories; reads verify the digest. Raw HTML snapshots are optional and only under full scope.
 - **Deletion:** deleting a session cascades its rows (foreign keys) and removes blobs that are no longer referenced by any source. SQLite WAL checkpoint/VACUUM and exports cleanup are manual/planned; retention TTL cleanup is not implemented.
@@ -210,14 +219,14 @@ The design is fixed even though the code is not written yet:
 ## 10. Reporting design
 
 - `reporting/builder.py` assembles `ReportData` from storage and applies the redaction policy once. `terminal.py`, `markdown.py` and `jsonfmt.py` only render what the builder provides.
-- **Terminal:** Rich tables for session metadata, summary metrics (including LLM/claim counters), queries, sources with status/domain/title/URL and redaction counts, and a Findings table with category, sensitivity, claim/text, evidence quote, method and verification (sensitive values shown in full only in permitted local view).
-- **Markdown:** session table, summary, queries, sources, Findings table (with a redaction notice where applicable), notes and limitations; table cells escape `|` and collapse newlines. Notes state that verified quotes prove existence, not truth.
+- **Terminal:** Rich tables for session metadata, summary metrics (including LLM/claim/cost counters), cost warnings, queries, sources with status/domain/title/URL and redaction counts, and a Findings table with category, sensitivity, claim/text, evidence quote, method and verification (sensitive values shown in full only in permitted local view).
+- **Markdown:** session table, summary, queries, sources, Findings table (with a redaction notice where applicable), notes, limitations and any cost warnings; table cells escape `|` and collapse newlines. Notes state that verified quotes prove existence, not truth.
 - **JSON:** `schema_version: "report-v1"`, tool version, generated timestamp, `include_sensitive`, session (including summary and budget snapshot), consent, queries, sources with hashes/statuses, findings with redaction flags, `evidence_quote`, `extraction_method`, claim fields, confidence and verification. Stable IDs allow downstream tooling.
 - Reports state that coverage is limited to examined sources, list blocked/failed sources, and do not claim completeness. Evidence-archive ZIP manifests, remediation sections and coverage-gap statistics are planned.
 
 ## 11. Remediation (planned, Phase 5)
 
-Designed but not implemented: an exposure register derived from personal findings; status lifecycle `identified → draft_ready → submitted → acknowledged → recheck_due → verified_removed | still_public | cannot_verify`; GDPR/POPIA request templates; draft-only removal requests (no automated sending); a `recheck` command that refetches under the same policy and compares hashes. “Removed” is never inferred from submission.
+Designed but not implemented: an exposure register derived from personal findings; status lifecycle `identified → draft_ready → submitted → acknowledged → recheck_due → verified_removed | still_public | cannot_verify`; request templates for the GDPR and other privacy laws; draft-only removal requests (no automated sending); a `recheck` command that refetches under the same policy and compares hashes. “Removed” is never inferred from submission.
 
 ## 12. Security summary
 

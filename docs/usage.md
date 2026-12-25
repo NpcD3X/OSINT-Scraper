@@ -72,26 +72,29 @@ osint-scraper research \
 | `--llm-provider` | Optional LLM provider for claim extraction (`ollama` local, `openrouter` external). Omit for deterministic-only mode. |
 | `--external-ai-sensitive-consent` | Flag (default off). Permits sending stored text that may contain sensitive values to an **external** LLM. Only effective in full sensitive scope; otherwise a note is printed and consent is recorded as not granted. |
 
-A run prints the terminal report and the session ID. If a configured limit or a query error stops remaining work, the status is `partial` and a note is shown; if the search provider rejects credentials or quotas, the session is marked `failed` and the command exits 1 (the partial record remains stored). LLM errors never fail or abort the run: they are counted in the summary and logged in `provider_calls`.
+A run prints the terminal report and the session ID. If a configured query/page/time/cost limit or a query error stops remaining work, the status is `partial` and a note is shown. Retryable search/LLM failures are retried with backoff/`Retry-After` and the circuit breaker (see [configuration.md](configuration.md)); every failed attempt is recorded. If search still fails after fallbacks with auth/quota errors, the session is marked `failed` and the command exits 1 (the partial record remains stored). LLM errors never fail or abort the run: they are counted in the summary and logged in `provider_calls`.
 
 ### What a run does
 
 1. Deterministic query families are generated from the target and depth (4 queries for QUICK, 8 for STANDARD, all for DEEP). Contact-hunting queries for a person are only generated in full sensitive scope.
-2. Each query is sent to the search provider (Tavily). Search hits are canonicalised and deduplicated.
-3. Up to the page budget, each unique URL is fetched directly under the strict policy:
+2. Each query is sent to the primary search provider (Tavily) and retried on `transient`/`rate_limited` errors with exponential backoff + jitter honouring `Retry-After`, under a per-provider circuit breaker. On failure the configured `research.search_fallback` providers are tried in order (all failures, including auth/quota/circuit-open, move to the next provider). The successful provider is recorded on the query; every failed attempt is a failed `provider_calls` row with latency and error. Search cost is estimated from user-configured pricing and recorded. Search hits are canonicalised and deduplicated.
+3. Up to the page budget, unique URLs are fetched under the strict policy **with bounded concurrency** (`research.concurrency`, default 4) while same-host requests remain serialized by the fetcher's per-host delay lock:
    - `robots.txt` is fetched and honoured; 401/403/5xx or an unreachable robots file disallows the fetch.
    - Hostnames must resolve only to public IP addresses; every redirect is re-validated.
    - Only `text/html`, `application/xhtml+xml` and `text/plain` are accepted; size, redirect count, timeout and per-host delay limits apply.
    - Blocked, unsupported and failed sources are recorded with their reason and appear in the report.
 4. Readable text and metadata are extracted. Email addresses and international phone numbers are detected. Unless the session has full scope, spans are replaced with `[REDACTED:<category>]` **before** the text is hashed and stored.
 5. The extracted text is stored as a gzip blob addressed by SHA-256. Raw HTML is only stored in full scope with `reporting.include_raw_snapshots = true`.
-6. **If an LLM provider is configured for the run:** each extracted page is passed to `LLMClaimExtractor` (truncated to `llm.max_input_chars` characters per page, default 12,000) with a strict JSON schema and prompt-injection-resistant instructions. The model returns atomic claims with a verbatim `quote`, `category`, `subject`, `predicate`, `object` and `confidence`.
+6. **If an LLM provider is configured for the run:** each extracted page is passed to `LLMClaimExtractor` (truncated to `llm.max_input_chars` characters per page, default 12,000) with a strict JSON schema and prompt-injection-resistant instructions. The model returns atomic claims with a verbatim `quote`, `category`, `subject`, `predicate`, `object` and `confidence`. LLM calls use the same retry/backoff and circuit-breaker policy as search.
    - Each quote is checked as an **exact substring** of the text the model was shown; its character span is computed from the stored text. Claims with fabricated/altered quotes, invalid categories, redaction markers in the quote, or beyond `llm.max_claims_per_page` (default 25) are rejected and counted.
    - Accepted claims are stored as findings with `extraction_method = "llm"`, `verification_status = "directly_supported"` and the verified evidence quote. The LLM's confidence is clamped to 0–1.
    - **Egress rule:** outside full scope the stored text is already redacted, so that redacted text may be sent to an external LLM. In full scope, **all** pages are **skipped** for external LLM providers unless `--external-ai-sensitive-consent` was granted, because raw stored text may contain sensitive values even when detectors miss them. Local providers (Ollama) are not subject to this external-egress skip.
-   - Token usage (`total_tokens`, when reported by the provider) and latency are recorded in `provider_calls` with `kind = "llm"`.
+   - Token usage (`total_tokens`, when reported by the provider) and latency are recorded in `provider_calls` with `kind = "llm"`; estimated cost is recorded when pricing is configured.
+7. **Cost caps:** if `budget.per_run_usd`/`budget.monthly_usd` is set, the effective cap is `min(per_run_usd, monthly remaining)` computed from current UTC-month recorded spend. Once recorded known spend reaches the cap, no new search queries are scheduled and remaining pages skip LLM extraction (`llm_skipped_budget`); the run is `partial` if work remained. Caps are soft at the call boundary: concurrent in-flight calls can overshoot slightly. Calls with no configured pricing record `cost_usd = null`, count in `cost_unknown_calls`, and produce `cost_warnings` when a cap is configured. See [configuration.md](configuration.md#cost-ledger-and-budget-caps) for pricing TOML fields and examples.
 
 Without `--llm-provider` (and when choosing "No LLM" in guided mode), step 6 is skipped entirely and no claims are produced; the rest of the pipeline is unchanged. Rule-based deterministic claim patterns are a planned addition.
+
+Reports show cost metrics (`cost_usd`, `max_cost_usd`, `cost_unknown_calls`, `cost_limit_reached`, `llm_skipped_budget`) in the summary and print cost warnings when caps cannot be enforced because pricing is missing. Costs are local estimates from your configured rates, not provider invoices.
 
 ### Findings
 
@@ -141,8 +144,8 @@ osint-scraper config path
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Success (including a `partial` research run that saved results) |
-| 1 | Runtime error (missing provider key/model, failed session, unknown session, provider test failure, LLM provider not ready) |
+| 0 | Success (including a `partial` research run that saved results because of query/page/time/cost limits or recoverable errors) |
+| 1 | Runtime error (missing provider key/model, failed session, unknown session, provider test failure, LLM provider not ready, invalid fallback configuration) |
 | 2 | Invalid usage/options (missing scripted options, invalid enum value, invalid consent value, bad `--format`) |
 
 ## Interpreting reports
