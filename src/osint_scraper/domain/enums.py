@@ -131,6 +131,17 @@ class LeadStatus(StrEnum):
     DISMISSED = "dismissed"
 
 
+class LeadKind(StrEnum):
+    DOMAIN = "domain"
+    HANDLE = "handle"
+    ORGANISATION = "organisation"
+    EMAIL = "email"
+    PHONE = "phone"
+
+
+SENSITIVE_LEAD_KINDS = frozenset({LeadKind.EMAIL.value, LeadKind.PHONE.value})
+
+
 class IdentityLinkStatus(StrEnum):
     PROPOSED = "proposed"
     CONFIRMED = "confirmed"

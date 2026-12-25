@@ -67,6 +67,7 @@ class ResearchSettings(BaseModel):
     extraction_fallback_min_chars: int = Field(default=200, ge=0, le=100_000)
     near_duplicate_threshold: float = Field(default=0.92, ge=0, le=1)
     near_duplicate_min_chars: int = Field(default=200, ge=0, le=1_000_000)
+    max_expansion_queries_per_round: int = Field(default=5, ge=0, le=50)
     retry: RetrySettings = Field(default_factory=RetrySettings)
     http: HttpSettings = Field(default_factory=HttpSettings)
     depth_presets: dict[str, DepthSettings] = Field(

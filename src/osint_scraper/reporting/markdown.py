@@ -95,6 +95,10 @@ def render_markdown(report: ReportData) -> str:
             "remediation_items_created",
             "raw_snapshots_pruned",
             "credentials_redacted",
+            "leads_discovered",
+            "leads_used",
+            "expansion_queries_run",
+            "expansion_rounds_run",
             "hit_limit",
         ):
             if key in summary and summary[key] is not None:
@@ -163,6 +167,32 @@ def render_markdown(report: ReportData) -> str:
         lines.append("_No queries were run._")
     lines.append("")
 
+    lines.append("## Leads")
+    lines.append("")
+    if report.leads:
+        if any(lead.redacted for lead in report.leads):
+            lines.append(
+                "_Sensitive lead values (email/phone) are redacted in this export. Use "
+                "`--include-sensitive` with a full-scope session to include them._"
+            )
+            lines.append("")
+        lines.append(
+            "_Leads are discovered identifiers used for bounded follow-up queries within "
+            "the depth preset's expansion-round and per-round caps. They are search "
+            "candidates, not confirmed identities; no automated contact is performed._"
+        )
+        lines.append("")
+        lines.append("| Lead ID | Kind | Status | Value | Source ID |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for lead in report.leads:
+            lines.append(
+                f"| {_cell(lead.id)} | {_cell(lead.kind)} | {_cell(lead.status)} | "
+                f"{_cell(lead.value_display)} | {_cell(lead.source_id)} |"
+            )
+    else:
+        lines.append("_No leads were discovered (lead expansion runs only when the depth preset allows it)._")
+    lines.append("")
+
     lines.append("## Sources examined")
     lines.append("")
     if report.sources:
@@ -201,6 +231,10 @@ def render_markdown(report: ReportData) -> str:
         ("sources failed", coverage.sources_failed),
         ("sources near-duplicates skipped", coverage.sources_duplicate),
         ("distinct extracted domains", coverage.distinct_domains),
+        ("expansion rounds run", coverage.expansion_rounds),
+        ("expansion queries run", coverage.expansion_queries),
+        ("leads discovered", coverage.leads_discovered),
+        ("leads used for expansion", coverage.leads_used),
     ):
         lines.append(f"| {cov_key} | {cov_value} |")
     if coverage.source_status_counts:

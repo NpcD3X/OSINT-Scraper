@@ -74,8 +74,23 @@ def report_to_dict(report: ReportData) -> dict[str, Any]:
                 "error": q.error,
                 "created_at": _iso(q.created_at),
                 "finished_at": _iso(q.finished_at),
+                "redacted": q.redacted,
             }
             for q in report.queries
+        ],
+        "leads": [
+            {
+                "id": lead.id,
+                "session_id": lead.session_id,
+                "source_id": lead.source_id,
+                "kind": lead.kind,
+                "value_normalized": lead.value_normalized,
+                "value_display": lead.value_display,
+                "status": lead.status,
+                "redacted": lead.redacted,
+                "created_at": _iso(lead.created_at),
+            }
+            for lead in report.leads
         ],
         "sources": [
             {

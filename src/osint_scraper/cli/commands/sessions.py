@@ -228,6 +228,52 @@ def verify_archive(
     fail(f"Archive verification failed with {len(result.errors)} error(s).")
 
 
+@sessions_app.command("leads")
+def list_leads(
+    session_id: str = typer.Argument(..., help="Session ID."),
+) -> None:
+    """List discovered leads and whether they were used for expansion queries."""
+    try:
+        runtime = build_runtime()
+    except OsintScraperError as exc:
+        fail(str(exc))
+    session = runtime.storage.get_session(session_id)
+    if session is None:
+        fail(f"No research session with id {session_id!r}.")
+    report = build_report(
+        runtime.storage,
+        session_id,
+        include_sensitive=session.sensitive_scope == "full",
+    )
+    console = Console()
+    if not report.leads:
+        console.print("No leads were discovered for this session.")
+        return
+    table = Table(title="Discovered leads (search candidates, not confirmed identities)")
+    table.add_column("Lead ID", style="bold")
+    table.add_column("Kind")
+    table.add_column("Status")
+    table.add_column("Value")
+    table.add_column("Source ID")
+    table.add_column("Created")
+    for lead in report.leads:
+        created = lead.created_at.strftime("%Y-%m-%d %H:%M") if lead.created_at else "-"
+        table.add_row(
+            escape(lead.id),
+            escape(lead.kind),
+            escape(lead.status),
+            escape(lead.value_display),
+            escape(lead.source_id or "-"),
+            escape(created),
+        )
+    console.print(table)
+    console.print(
+        "[dim]Expansion rounds and per-round query caps come from the depth preset and "
+        "[research] max_expansion_queries_per_round; leads marked 'new' were not used "
+        "(round/query/budget caps or duplicate query).[/dim]"
+    )
+
+
 @sessions_app.command("prune-snapshots")
 def prune_snapshots(
     days: Annotated[

@@ -1055,3 +1055,94 @@ def test_sessions_archive_verify_and_prune_snapshots_cli(
     assert "disabled" in _output(result)
     result = runner.invoke(app, ["sessions", "prune-snapshots", "--days", "-1"])
     assert result.exit_code == 2
+
+
+def test_sessions_leads_cli_shows_statuses_and_full_scope_values(
+    cli_env: AppPaths,
+) -> None:
+    from osint_scraper.domain.enums import (
+        ResearchPurpose,
+        SensitiveScope,
+        SessionStatus,
+        SubjectRelationship,
+        TargetKind,
+    )
+    from osint_scraper.storage.models import LeadRow, SessionRow, SourceRow
+
+    storage = _db(cli_env)
+    storage.add_session(
+        SessionRow(
+            id="ses_cli_leads",
+            target_kind=TargetKind.PERSON.value,
+            target_value="Alice Example",
+            purpose=ResearchPurpose.PERSONAL_AUDIT.value,
+            relationship=SubjectRelationship.SELF.value,
+            depth="standard",
+            sensitive_consent=True,
+            sensitive_scope=SensitiveScope.FULL.value,
+            jurisdiction="GDPR",
+            status=SessionStatus.COMPLETED.value,
+        )
+    )
+    storage.add_source(
+        SourceRow(
+            id="src_cli_lead",
+            session_id="ses_cli_leads",
+            url="https://directory.example.net/alice",
+            canonical_url="https://directory.example.net/alice",
+            domain="example.net",
+            status="extracted",
+        )
+    )
+    storage.add_lead(
+        LeadRow(
+            id="led_public",
+            session_id="ses_cli_leads",
+            source_id="src_cli_lead",
+            kind="domain",
+            value_normalized="partner.org",
+            value_display="partner.org",
+            status="used",
+        )
+    )
+    storage.add_lead(
+        LeadRow(
+            id="led_email",
+            session_id="ses_cli_leads",
+            source_id="src_cli_lead",
+            kind="email",
+            value_normalized="alice@example.org",
+            value_display="alice@example.org",
+            status="new",
+        )
+    )
+    empty = SessionRow(
+        id="ses_cli_noleads",
+        target_kind=TargetKind.DOMAIN.value,
+        target_value="example.com",
+        purpose=ResearchPurpose.PUBLIC_COMPANY_RESEARCH.value,
+        relationship=SubjectRelationship.THIRD_PARTY.value,
+        depth="quick",
+        sensitive_consent=False,
+        sensitive_scope=SensitiveScope.NONE.value,
+        jurisdiction="GDPR",
+        status=SessionStatus.COMPLETED.value,
+    )
+    storage.add_session(empty)
+    storage.database.close()
+
+    result = runner.invoke(app, ["sessions", "leads", "ses_cli_leads"])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Discovered leads" in text
+    assert "partner.org" in text and "domain" in text and "used" in text
+    assert "alice@example.org" in text  # full-scope local terminal view
+    assert "email" in text and "new" in text
+
+    result = runner.invoke(app, ["sessions", "leads", "ses_cli_noleads"])
+    assert result.exit_code == 0
+    assert "No leads were discovered" in _output(result)
+
+    result = runner.invoke(app, ["sessions", "leads", "ses_unknown"])
+    assert result.exit_code == 1
+    assert "No research session" in _output(result)

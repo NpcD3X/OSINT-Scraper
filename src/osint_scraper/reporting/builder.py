@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from osint_scraper.domain.enums import (
+    SENSITIVE_LEAD_KINDS,
     SensitiveScope,
     Sensitivity,
     SessionStatus,
@@ -22,6 +23,7 @@ from osint_scraper.storage.models import (
     ConsentRow,
     FindingRow,
     IdentityLinkRow,
+    LeadRow,
     QueryRow,
     RemediationRow,
     SessionRow,
@@ -58,6 +60,33 @@ class FindingView:
 
 
 @dataclass(frozen=True)
+class QueryView:
+    id: str
+    query_text: str
+    family: str
+    status: str
+    provider: str | None
+    result_count: int
+    error: str | None
+    created_at: datetime | None
+    finished_at: datetime | None
+    redacted: bool = False
+
+
+@dataclass(frozen=True)
+class LeadView:
+    id: str
+    session_id: str
+    source_id: str | None
+    kind: str
+    value_normalized: str
+    value_display: str
+    status: str
+    created_at: datetime | None
+    redacted: bool = False
+
+
+@dataclass(frozen=True)
 class CoverageSummary:
     queries_planned: int
     queries_run: int
@@ -70,6 +99,10 @@ class CoverageSummary:
     sources_failed: int
     distinct_domains: int
     sources_duplicate: int = 0
+    expansion_queries: int = 0
+    expansion_rounds: int = 0
+    leads_discovered: int = 0
+    leads_used: int = 0
     source_status_counts: dict[str, int] = field(default_factory=dict)
     gaps: tuple[str, ...] = ()
 
@@ -119,7 +152,8 @@ class MethodologyInfo:
 class ReportData:
     session: SessionRow
     consent: ConsentRow | None
-    queries: list[QueryRow]
+    queries: list[QueryView]
+    leads: list[LeadView]
     sources: list[SourceRow]
     findings: list[FindingView]
     identity_links: list[IdentityLinkRow]
@@ -167,8 +201,49 @@ _UNCONFIRMED_STATUSES = frozenset(
 _SENSITIVE_LEVELS = frozenset({Sensitivity.PERSONAL.value, Sensitivity.RESTRICTED.value})
 
 
+_SENSITIVE_EXPANSION_FAMILIES = frozenset({"expansion_email", "expansion_phone"})
+
+
+def _query_view(row: QueryRow, *, include_sensitive: bool) -> QueryView:
+    # Queries generated from sensitive (email/phone) leads can contain the raw
+    # identifier. Exports stay redacted unless the full-scope session explicitly
+    # requests --include-sensitive, mirroring finding redaction.
+    redact = (
+        not include_sensitive and row.family in _SENSITIVE_EXPANSION_FAMILIES
+    )
+    return QueryView(
+        id=row.id,
+        query_text=REDACTED_SENSITIVE if redact else row.query_text,
+        family=row.family,
+        status=row.status,
+        provider=row.provider,
+        result_count=row.result_count,
+        error=row.error,
+        created_at=row.created_at,
+        finished_at=row.finished_at,
+        redacted=redact,
+    )
+
+
+def _lead_view(row: LeadRow, *, include_sensitive: bool) -> LeadView:
+    # Email/phone leads only exist in full scope; hide their values from default
+    # exports and the redacted terminal view, like other sensitive findings.
+    redact = not include_sensitive and row.kind in SENSITIVE_LEAD_KINDS
+    return LeadView(
+        id=row.id,
+        session_id=row.session_id,
+        source_id=row.source_id,
+        kind=row.kind,
+        value_normalized=REDACTED_SENSITIVE if redact else row.value_normalized,
+        value_display=REDACTED_SENSITIVE if redact else row.value_display,
+        status=row.status,
+        created_at=row.created_at,
+        redacted=redact,
+    )
+
+
 def _build_coverage(
-    session: SessionRow, queries: list[QueryRow], sources: list[SourceRow]
+    session: SessionRow, queries: list[QueryView], sources: list[SourceRow]
 ) -> CoverageSummary:
     summary = session.summary or {}
     status_counts = Counter(source.status for source in sources)
@@ -243,6 +318,10 @@ def _build_coverage(
         sources_failed=failed,
         distinct_domains=len(domains),
         sources_duplicate=status_counts[SourceStatus.DUPLICATE.value],
+        expansion_queries=int(summary.get("expansion_queries_run", 0)),
+        expansion_rounds=int(summary.get("expansion_rounds_run", 0)),
+        leads_discovered=int(summary.get("leads_discovered", 0)),
+        leads_used=int(summary.get("leads_used", 0)),
         source_status_counts=dict(sorted(status_counts.items())),
         gaps=tuple(gaps),
     )
@@ -377,7 +456,14 @@ def build_report(
         source.id: assess_source_reliability(source, target) for source in sources
     }
     contradictions = find_contradictions(raw_findings, sources)
-    queries = storage.list_queries(session_id)
+    queries = [
+        _query_view(row, include_sensitive=can_include)
+        for row in storage.list_queries(session_id)
+    ]
+    leads = [
+        _lead_view(row, include_sensitive=can_include)
+        for row in storage.list_leads(session_id)
+    ]
     remediation_items = storage.list_remediation_items(session_id)
     consent = storage.get_consent(session_id)
     audit_events = storage.list_audit_events(session_id)
@@ -385,6 +471,7 @@ def build_report(
         session=session,
         consent=consent,
         queries=queries,
+        leads=leads,
         sources=sources,
         findings=findings,
         identity_links=identity_links,

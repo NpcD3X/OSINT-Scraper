@@ -86,6 +86,10 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             "remediation_items_created",
             "raw_snapshots_pruned",
             "credentials_redacted",
+            "leads_discovered",
+            "leads_used",
+            "expansion_queries_run",
+            "expansion_rounds_run",
             "hit_limit",
         ):
             if key in summary and summary[key] is not None:
@@ -148,6 +152,29 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             )
         console.print(qtable)
 
+    if report.leads:
+        ltable = Table(title="Leads (bounded expansion candidates; not confirmed identities)")
+        ltable.add_column("Lead ID")
+        ltable.add_column("Kind")
+        ltable.add_column("Status")
+        ltable.add_column("Value")
+        ltable.add_column("Source ID")
+        for lead in report.leads:
+            ltable.add_row(
+                escape(lead.id),
+                escape(lead.kind),
+                escape(lead.status),
+                escape(lead.value_display),
+                escape(lead.source_id or "-"),
+            )
+        console.print(ltable)
+        if any(lead.redacted for lead in report.leads):
+            console.print(
+                "[yellow]Sensitive lead values were redacted in this view.[/yellow]"
+            )
+    else:
+        console.print("No leads were discovered (expansion requires a depth preset with rounds).")
+
     if report.sources:
         stable = Table(title="Sources examined")
         stable.add_column("Status")
@@ -187,6 +214,10 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         ("sources failed", coverage.sources_failed),
         ("sources near-duplicates skipped", coverage.sources_duplicate),
         ("distinct extracted domains", coverage.distinct_domains),
+        ("expansion rounds run", coverage.expansion_rounds),
+        ("expansion queries run", coverage.expansion_queries),
+        ("leads discovered", coverage.leads_discovered),
+        ("leads used for expansion", coverage.leads_used),
     ):
         cov_table.add_row(escape(cov_key), str(cov_value))
     console.print(cov_table)

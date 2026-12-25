@@ -28,6 +28,7 @@ from osint_scraper.costs import compute_call_cost, pricing_configured
 from osint_scraper.domain.enums import (
     FindingCategory,
     IdentityLinkStatus,
+    LeadStatus,
     ProviderKind,
     QueryStatus,
     SensitiveScope,
@@ -38,8 +39,15 @@ from osint_scraper.domain.enums import (
 )
 from osint_scraper.domain.models import SessionRequest, Target, new_id, utcnow
 from osint_scraper.engine.budget import RunBudget
-from osint_scraper.engine.queries import generate_queries
-from osint_scraper.errors import ConfigError
+from osint_scraper.engine.leads import (
+    DiscoveredLead,
+    discover_leads_from_text,
+    discover_org_leads,
+    expansion_query_for_lead,
+    normalize_query_key,
+)
+from osint_scraper.engine.queries import PlannedQuery, generate_queries
+from osint_scraper.errors import ConfigError, StorageError
 from osint_scraper.extraction.claims import (
     LLMClaimExtractor,
     VerifiedClaim,
@@ -77,6 +85,7 @@ from osint_scraper.storage.models import (
     ConsentRow,
     FindingRow,
     IdentityLinkRow,
+    LeadRow,
     ProviderCallRow,
     QueryRow,
     SessionRow,
@@ -126,6 +135,10 @@ class RunSummary:
     raw_snapshots_pruned: int = 0
     credentials_redacted: int = 0
     sources_duplicate: int = 0
+    leads_discovered: int = 0
+    leads_used: int = 0
+    expansion_queries_run: int = 0
+    expansion_rounds_run: int = 0
     hit_limit: bool = False
     error: str | None = None
 
@@ -803,6 +816,97 @@ class ResearchRunner:
             error=f"attempt {attempt.attempt}: {attempt.error}",
         )
 
+    def _discover_and_store_leads(
+        self,
+        *,
+        session_id: str,
+        new_sources: Sequence[SourceRow],
+        target: Target,
+        scope: SensitiveScope,
+        stats: dict[str, int],
+        existing_lead_keys: set[tuple[str, str]],
+    ) -> int:
+        """Discover leads from freshly extracted sources; persist new ones as ``new``."""
+        extracted = [
+            source
+            for source in new_sources
+            if source.status == SourceStatus.EXTRACTED.value
+        ]
+        if not extracted:
+            return 0
+        candidates: list[DiscoveredLead] = []
+        for source in extracted:
+            if not source.text_hash:
+                continue
+            try:
+                stored_text = self._blobs.get_text(source.text_hash)
+            except StorageError as exc:
+                logger.warning("Could not read evidence text for lead discovery: %s", exc)
+                continue
+            candidates.extend(
+                discover_leads_from_text(
+                    stored_text,
+                    source_id=source.id,
+                    final_url=source.final_url or source.url,
+                    target=target,
+                    scope=scope,
+                )
+            )
+        source_ids = {source.id for source in extracted}
+        findings = [
+            finding
+            for finding in self._storage.list_findings(session_id)
+            if finding.source_id in source_ids
+        ]
+        candidates.extend(discover_org_leads(findings, target=target, source_ids=source_ids))
+
+        added = 0
+        for candidate in candidates:
+            key = (candidate.kind, candidate.value_normalized)
+            if key in existing_lead_keys:
+                continue
+            existing_lead_keys.add(key)
+            self._storage.add_lead(
+                LeadRow(
+                    id=new_id("led"),
+                    session_id=session_id,
+                    source_id=candidate.source_id,
+                    kind=candidate.kind,
+                    value_normalized=candidate.value_normalized,
+                    value_display=candidate.value_display,
+                    status=LeadStatus.NEW.value,
+                )
+            )
+            added += 1
+        stats["leads_discovered"] += added
+        return added
+
+    def _next_expansion_queries(
+        self,
+        *,
+        session_id: str,
+        target: Target,
+        per_round_cap: int,
+        round_number: int,
+        seen_query_keys: set[str],
+    ) -> list[PlannedQuery]:
+        """Choose up to ``per_round_cap`` new queries from unused (``new``) leads."""
+        next_queries: list[PlannedQuery] = []
+        for lead in self._storage.list_leads(session_id):
+            if len(next_queries) >= per_round_cap:
+                break
+            if lead.status != LeadStatus.NEW.value:
+                continue
+            query = expansion_query_for_lead(lead, target, round_number=round_number)
+            if query is None:
+                continue
+            key = normalize_query_key(query.text)
+            if key in seen_query_keys:
+                continue
+            seen_query_keys.add(key)
+            next_queries.append(query)
+        return next_queries
+
     async def run(self, request: SessionRequest) -> RunSummary:
         scope = resolve_sensitive_scope(
             request.purpose, request.relationship, request.sensitive_consent
@@ -851,6 +955,10 @@ class ResearchRunner:
             "raw_snapshots_pruned": 0,
             "credentials_redacted": 0,
             "sources_duplicate": 0,
+            "leads_discovered": 0,
+            "leads_used": 0,
+            "expansion_queries_run": 0,
+            "expansion_rounds_run": 0,
         }
         hit_limit = False
         had_query_errors = False
@@ -934,7 +1042,171 @@ class ResearchRunner:
                 partial(self._record_fallback_failure, session_id=session_id)
             )
         try:
-            for planned_query in planned:
+            round_queries: list[PlannedQuery] = list(planned)
+            seen_query_keys: set[str] = {
+                normalize_query_key(query.text) for query in planned
+            }
+            processed_source_ids: set[str] = set()
+            existing_lead_keys: set[tuple[str, str]] = {
+                (lead.kind, lead.value_normalized)
+                for lead in self._storage.list_leads(session_id)
+            }
+            expansion_rounds_run = 0
+            round_number = 0
+            stop_expansion = False
+            while True:
+                for planned_query in round_queries:
+                    if budget.cost_cap_reached:
+                        cost_limit_reached = True
+                        hit_limit = True
+                        stop_expansion = True
+                        break
+                    if not budget.can_query():
+                        hit_limit = True
+                        stop_expansion = True
+                        break
+                    budget.consume_query()
+                    stats["queries_run"] += 1
+                    if planned_query.expansion_round > 0:
+                        stats["expansion_queries_run"] += 1
+                    if planned_query.lead_id is not None:
+                        self._storage.update_lead(
+                            planned_query.lead_id, status=LeadStatus.USED.value
+                        )
+                        stats["leads_used"] += 1
+                    query_id = new_id("qry")
+                    self._storage.add_query(
+                        QueryRow(
+                            id=query_id,
+                            session_id=session_id,
+                            query_text=planned_query.text,
+                            family=planned_query.family,
+                            status=QueryStatus.PENDING.value,
+                            provider=search_provider_name,
+                        )
+                    )
+                    try:
+                        response, search_latency_ms, used_provider = (
+                            await self._search_with_fallback(
+                                session_id=session_id,
+                                query=planned_query.text,
+                                max_results=preset.max_results_per_query,
+                            )
+                        )
+                    except ProviderError as exc:
+                        had_query_errors = True
+                        self._storage.update_query(
+                            query_id,
+                            status=QueryStatus.FAILED.value,
+                            error=str(exc),
+                            finished_at=utcnow(),
+                        )
+                        logger.warning("Search query failed: %s", exc)
+                        if isinstance(exc, (ProviderAuthError, ProviderQuotaError)):
+                            status = SessionStatus.FAILED
+                            error_message = str(exc)
+                            stop_expansion = True
+                            break
+                        continue
+
+                    hits = list(response.hits[: preset.max_results_per_query])
+                    search_cost = compute_call_cost(
+                        self._pricing(used_provider),
+                        ProviderKind.SEARCH,
+                        units=float(len(hits)),
+                    )
+                    budget.record_cost(search_cost)
+                    self._log_call(
+                        session_id=session_id,
+                        provider=used_provider,
+                        kind=ProviderKind.SEARCH,
+                        status="ok",
+                        latency_ms=search_latency_ms,
+                        units=float(len(hits)),
+                        cost_usd=search_cost,
+                    )
+                    self._storage.update_query(
+                        query_id,
+                        status=QueryStatus.DONE.value,
+                        result_count=len(hits),
+                        provider=used_provider,
+                        finished_at=utcnow(),
+                    )
+                    stats["search_hits"] += len(hits)
+
+                    tasks: list[asyncio.Task[None]] = []
+                    page_budget_exhausted = False
+                    for hit in hits:
+                        canonical_url = canonicalize_url(hit.url)
+                        if not canonical_url or canonical_url in seen_canonical:
+                            continue
+                        seen_canonical.add(canonical_url)
+                        if not budget.can_fetch_page():
+                            hit_limit = True
+                            page_budget_exhausted = True
+                            break
+                        budget.consume_page()
+                        stats["pages_attempted"] += 1
+                        tasks.append(
+                            asyncio.create_task(
+                                self._run_page_task(
+                                    semaphore=semaphore,
+                                    session_id=session_id,
+                                    hit=hit,
+                                    canonical_url=canonical_url,
+                                    target=request.target,
+                                    scope=scope,
+                                    external_llm_sensitive=external_llm_sensitive,
+                                    budget=budget,
+                                    stats=stats,
+                                    duplicates=duplicates,
+                                    content_lock=content_lock,
+                                )
+                            )
+                        )
+                    if tasks:
+                        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                        for outcome in outcomes:
+                            if isinstance(outcome, BaseException):
+                                raise outcome
+                    if page_budget_exhausted:
+                        hit_limit = True
+                        stop_expansion = True
+                        break
+
+                if stop_expansion or status is SessionStatus.FAILED:
+                    break
+                per_round_cap = self._config.research.max_expansion_queries_per_round
+                if per_round_cap <= 0 or budget.max_expansion_rounds <= 0:
+                    break
+                all_sources = self._storage.list_sources(session_id)
+                new_sources = [
+                    source
+                    for source in all_sources
+                    if source.id not in processed_source_ids
+                ]
+                processed_source_ids.update(source.id for source in all_sources)
+                new_leads = self._discover_and_store_leads(
+                    session_id=session_id,
+                    new_sources=new_sources,
+                    target=request.target,
+                    scope=scope,
+                    stats=stats,
+                    existing_lead_keys=existing_lead_keys,
+                )
+                if round_number >= budget.max_expansion_rounds:
+                    # Leads from the final allowed round are recorded but not expanded.
+                    break
+                next_round = round_number + 1
+                next_queries = self._next_expansion_queries(
+                    session_id=session_id,
+                    target=request.target,
+                    per_round_cap=per_round_cap,
+                    round_number=next_round,
+                    seen_query_keys=seen_query_keys,
+                )
+                if not next_queries:
+                    break
                 if budget.cost_cap_reached:
                     cost_limit_reached = True
                     hit_limit = True
@@ -942,104 +1214,21 @@ class ResearchRunner:
                 if not budget.can_query():
                     hit_limit = True
                     break
-                budget.consume_query()
-                stats["queries_run"] += 1
-                query_id = new_id("qry")
-                self._storage.add_query(
-                    QueryRow(
-                        id=query_id,
-                        session_id=session_id,
-                        query_text=planned_query.text,
-                        family=planned_query.family,
-                        status=QueryStatus.PENDING.value,
-                        provider=search_provider_name,
-                    )
-                )
-                try:
-                    response, search_latency_ms, used_provider = (
-                        await self._search_with_fallback(
-                            session_id=session_id,
-                            query=planned_query.text,
-                            max_results=preset.max_results_per_query,
-                        )
-                    )
-                except ProviderError as exc:
-                    had_query_errors = True
-                    self._storage.update_query(
-                        query_id,
-                        status=QueryStatus.FAILED.value,
-                        error=str(exc),
-                        finished_at=utcnow(),
-                    )
-                    logger.warning("Search query failed: %s", exc)
-                    if isinstance(exc, (ProviderAuthError, ProviderQuotaError)):
-                        status = SessionStatus.FAILED
-                        error_message = str(exc)
-                        break
-                    continue
-
-                hits = list(response.hits[: preset.max_results_per_query])
-                search_cost = compute_call_cost(
-                    self._pricing(used_provider),
-                    ProviderKind.SEARCH,
-                    units=float(len(hits)),
-                )
-                budget.record_cost(search_cost)
-                self._log_call(
+                self._storage.add_audit_event(
+                    "lead_expansion_round",
                     session_id=session_id,
-                    provider=used_provider,
-                    kind=ProviderKind.SEARCH,
-                    status="ok",
-                    latency_ms=search_latency_ms,
-                    units=float(len(hits)),
-                    cost_usd=search_cost,
+                    details={
+                        "round": next_round,
+                        "new_leads": new_leads,
+                        "queries": len(next_queries),
+                        "max_expansion_rounds": budget.max_expansion_rounds,
+                        "per_round_cap": per_round_cap,
+                    },
                 )
-                self._storage.update_query(
-                    query_id,
-                    status=QueryStatus.DONE.value,
-                    result_count=len(hits),
-                    provider=used_provider,
-                    finished_at=utcnow(),
-                )
-                stats["search_hits"] += len(hits)
-
-                tasks: list[asyncio.Task[None]] = []
-                page_budget_exhausted = False
-                for hit in hits:
-                    canonical_url = canonicalize_url(hit.url)
-                    if not canonical_url or canonical_url in seen_canonical:
-                        continue
-                    seen_canonical.add(canonical_url)
-                    if not budget.can_fetch_page():
-                        hit_limit = True
-                        page_budget_exhausted = True
-                        break
-                    budget.consume_page()
-                    stats["pages_attempted"] += 1
-                    tasks.append(
-                        asyncio.create_task(
-                            self._run_page_task(
-                                semaphore=semaphore,
-                                session_id=session_id,
-                                hit=hit,
-                                canonical_url=canonical_url,
-                                target=request.target,
-                                scope=scope,
-                                external_llm_sensitive=external_llm_sensitive,
-                                budget=budget,
-                                stats=stats,
-                                duplicates=duplicates,
-                                content_lock=content_lock,
-                            )
-                        )
-                    )
-                if tasks:
-                    outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-                    for outcome in outcomes:
-                        if isinstance(outcome, BaseException):
-                            raise outcome
-                if page_budget_exhausted:
-                    break
+                round_number = next_round
+                expansion_rounds_run += 1
+                round_queries = next_queries
+            stats["expansion_rounds_run"] = expansion_rounds_run
 
             # Propose identity links between extracted sources. These are
             # persisted as "proposed" only; nothing is auto-confirmed/merged.
@@ -1159,6 +1348,10 @@ class ResearchRunner:
             raw_snapshots_pruned=stats["raw_snapshots_pruned"],
             credentials_redacted=stats["credentials_redacted"],
             sources_duplicate=stats["sources_duplicate"],
+            leads_discovered=stats["leads_discovered"],
+            leads_used=stats["leads_used"],
+            expansion_queries_run=stats["expansion_queries_run"],
+            expansion_rounds_run=stats["expansion_rounds_run"],
             hit_limit=hit_limit,
             error=error_message,
         )
@@ -1197,6 +1390,10 @@ class ResearchRunner:
                 "raw_snapshots_pruned": stats["raw_snapshots_pruned"],
                 "credentials_redacted": stats["credentials_redacted"],
                 "sources_duplicate": stats["sources_duplicate"],
+                "leads_discovered": stats["leads_discovered"],
+                "leads_used": stats["leads_used"],
+                "expansion_queries_run": stats["expansion_queries_run"],
+                "expansion_rounds_run": stats["expansion_rounds_run"],
                 "hit_limit": hit_limit,
             },
         )

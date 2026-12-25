@@ -170,6 +170,20 @@ class Storage:
         with self.database.session() as session:
             session.add(row)
 
+    def get_lead(self, lead_id: str) -> LeadRow | None:
+        with self.database.session() as session:
+            return session.get(LeadRow, lead_id)
+
+    def update_lead(self, lead_id: str, **fields: Any) -> None:
+        with self.database.session() as session:
+            row = session.get(LeadRow, lead_id)
+            if row is None:
+                raise KeyError(f"Unknown lead: {lead_id}")
+            for key, value in fields.items():
+                if not hasattr(row, key):
+                    raise AttributeError(f"Unknown lead field: {key}")
+                setattr(row, key, value)
+
     def list_leads(self, session_id: str) -> list[LeadRow]:
         with self.database.session() as session:
             stmt = (
