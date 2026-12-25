@@ -1,0 +1,502 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Research runner: bounded search -> extract -> store pipeline (v0.1 slice)."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from osint_scraper.config.settings import AppConfig
+from osint_scraper.content.canonical import canonicalize_url, registered_domain
+from osint_scraper.content.detectors.pii import Detection, detect_pii, redact_detections
+from osint_scraper.content.extract import ExtractionError
+from osint_scraper.content.fetcher import FetchBlocked, FetchFailed, FetchUnsupported
+from osint_scraper.domain.enums import (
+    FindingCategory,
+    ProviderKind,
+    QueryStatus,
+    SensitiveScope,
+    Sensitivity,
+    SessionStatus,
+    SourceStatus,
+    VerificationStatus,
+)
+from osint_scraper.domain.models import SessionRequest, new_id, utcnow
+from osint_scraper.engine.budget import RunBudget
+from osint_scraper.engine.queries import generate_queries
+from osint_scraper.errors import ConfigError
+from osint_scraper.privacy.policy import (
+    POLICY_PROFILE,
+    may_store_raw_snapshot,
+    resolve_sensitive_scope,
+)
+from osint_scraper.providers.base import ExtractionProvider, SearchHit, SearchProvider
+from osint_scraper.providers.errors import (
+    ProviderAuthError,
+    ProviderError,
+    ProviderQuotaError,
+)
+from osint_scraper.storage.blobs import BlobStore
+from osint_scraper.storage.models import (
+    ConsentRow,
+    FindingRow,
+    ProviderCallRow,
+    QueryRow,
+    SessionRow,
+    SourceRow,
+)
+from osint_scraper.storage.repository import Storage
+
+logger = logging.getLogger("osint_scraper.engine")
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    session_id: str
+    status: SessionStatus
+    queries_planned: int
+    queries_run: int
+    search_hits: int
+    pages_attempted: int
+    sources_extracted: int
+    sources_blocked_robots: int
+    sources_blocked_policy: int
+    sources_failed: int
+    sensitive_findings: int
+    redactions: int
+    hit_limit: bool
+    error: str | None = None
+
+
+class ResearchRunner:
+    """Execute one research session against a search + extraction provider."""
+
+    def __init__(
+        self,
+        *,
+        storage: Storage,
+        blobs: BlobStore,
+        config: AppConfig,
+        search_provider: SearchProvider,
+        extraction_provider: ExtractionProvider,
+    ) -> None:
+        self._storage = storage
+        self._blobs = blobs
+        self._config = config
+        self._search = search_provider
+        self._extractor = extraction_provider
+
+    def _log_call(
+        self,
+        *,
+        session_id: str,
+        provider: str,
+        kind: ProviderKind,
+        status: str,
+        latency_ms: int | None = None,
+        units: float | None = None,
+        error: str | None = None,
+    ) -> None:
+        self._storage.add_provider_call(
+            ProviderCallRow(
+                id=new_id("cal"),
+                session_id=session_id,
+                provider=provider,
+                kind=kind.value,
+                status=status,
+                latency_ms=latency_ms,
+                cost_usd=None,
+                units=units,
+                error=error,
+            )
+        )
+
+    async def _process_hit(
+        self,
+        *,
+        session_id: str,
+        hit: SearchHit,
+        canonical_url: str,
+        scope: SensitiveScope,
+        stats: dict[str, int],
+    ) -> None:
+        source_id = new_id("src")
+        fetched_at = utcnow()
+        base_kwargs: dict[str, Any] = {
+            "id": source_id,
+            "session_id": session_id,
+            "url": hit.url,
+            "canonical_url": canonical_url,
+            "domain": registered_domain(hit.url),
+            "created_at": fetched_at,
+        }
+
+        def source_row(**fields: Any) -> SourceRow:
+            return SourceRow(**{**base_kwargs, **fields})
+        try:
+            document = await self._extractor.extract(hit.url)
+        except FetchBlocked as exc:
+            status = (
+                SourceStatus.BLOCKED_ROBOTS if exc.kind == "robots" else SourceStatus.BLOCKED_POLICY
+            )
+            if status is SourceStatus.BLOCKED_ROBOTS:
+                stats["sources_blocked_robots"] += 1
+            else:
+                stats["sources_blocked_policy"] += 1
+            self._storage.add_source(source_row(status=status.value, error=str(exc)))
+            logger.info("Blocked %s: %s", hit.url, exc)
+            return
+        except FetchUnsupported as exc:
+            stats["sources_failed"] += 1
+            self._storage.add_source(
+                source_row(status=SourceStatus.UNSUPPORTED.value, error=str(exc))
+            )
+            logger.info("Unsupported %s: %s", hit.url, exc)
+            return
+        except FetchFailed as exc:
+            stats["sources_failed"] += 1
+            self._storage.add_source(
+                source_row(
+                    status=SourceStatus.FETCH_FAILED.value,
+                    status_code=exc.status_code,
+                    error=str(exc),
+                )
+            )
+            logger.info("Fetch failed %s: %s", hit.url, exc)
+            return
+        except ExtractionError as exc:
+            stats["sources_failed"] += 1
+            self._storage.add_source(
+                source_row(
+                    status=SourceStatus.EXTRACTION_FAILED.value,
+                    error=str(exc),
+                )
+            )
+            logger.info("Extraction failed %s: %s", hit.url, exc)
+            return
+        except Exception as exc:
+            logger.exception("Unexpected extraction error for %s", hit.url)
+            stats["sources_failed"] += 1
+            self._storage.add_source(
+                source_row(
+                    status=SourceStatus.EXTRACTION_FAILED.value,
+                    error=f"unexpected extraction error: {type(exc).__name__}",
+                )
+            )
+            return
+
+        text = document.text
+        detections = detect_pii(text)
+        if scope is SensitiveScope.FULL:
+            stored_text = text
+            redaction_count = 0
+        else:
+            stored_text = redact_detections(text, detections)
+            redaction_count = len(detections)
+
+        text_hash = self._blobs.put_text(stored_text)
+        raw_hash: str | None = None
+        if (
+            may_store_raw_snapshot(scope, self._config.reporting.include_raw_snapshots)
+            and document.raw_html is not None
+        ):
+            raw_hash = self._blobs.put_text(document.raw_html)
+
+        self._storage.add_source(
+            source_row(
+                final_url=document.final_url,
+                domain=registered_domain(document.final_url or hit.url),
+                title=document.title,
+                author=document.author,
+                published_at=document.published_at,
+                site_name=document.site_name,
+                status=SourceStatus.EXTRACTED.value,
+                status_code=document.status_code,
+                extraction_provider=document.extraction_provider,
+                content_type=document.content_type,
+                text_hash=text_hash,
+                raw_hash=raw_hash,
+                byte_size=len(stored_text.encode("utf-8")),
+                redaction_count=redaction_count,
+                fetched_at=fetched_at,
+            )
+        )
+        stats["sources_extracted"] += 1
+        stats["redactions"] += redaction_count
+
+        if scope is SensitiveScope.FULL:
+            for detection in detections:
+                self._store_sensitive_finding(session_id, source_id, detection)
+                stats["sensitive_findings"] += 1
+
+        logger.info(
+            "Extracted %s (%d chars, %d sensitive detections)",
+            hit.url,
+            len(stored_text),
+            len(detections),
+        )
+
+    def _store_sensitive_finding(
+        self, session_id: str, source_id: str, detection: Detection
+    ) -> None:
+        self._storage.add_finding(
+            FindingRow(
+                id=new_id("fnd"),
+                session_id=session_id,
+                source_id=source_id,
+                category=FindingCategory.SENSITIVE_PERSONAL.value,
+                sensitivity=Sensitivity.RESTRICTED.value,
+                text=detection.value,
+                evidence_span_start=detection.start,
+                evidence_span_end=detection.end,
+                confidence=1.0,
+                verification_status=VerificationStatus.DIRECTLY_SUPPORTED.value,
+            )
+        )
+
+    async def run(self, request: SessionRequest) -> RunSummary:
+        scope = resolve_sensitive_scope(
+            request.purpose, request.relationship, request.sensitive_consent
+        )
+        preset = self._config.research.depth_presets.get(request.depth.value)
+        if preset is None:
+            raise ConfigError(f"No depth preset configured for {request.depth.value!r}.")
+        budget = RunBudget.from_preset(preset)
+        session_id = new_id("ses")
+        created_at = utcnow()
+        search_provider_name = self._search.info.name
+        planned = generate_queries(
+            request.target,
+            request.depth,
+            sensitive_scope=scope,
+            max_queries=preset.max_queries,
+        )
+        stats: dict[str, int] = {
+            "queries_run": 0,
+            "search_hits": 0,
+            "pages_attempted": 0,
+            "sources_extracted": 0,
+            "sources_blocked_robots": 0,
+            "sources_blocked_policy": 0,
+            "sources_failed": 0,
+            "sensitive_findings": 0,
+            "redactions": 0,
+        }
+        hit_limit = False
+        had_query_errors = False
+        status = SessionStatus.COMPLETED
+        error_message: str | None = None
+
+        session_row = SessionRow(
+            id=session_id,
+            target_kind=request.target.kind.value,
+            target_value=request.target.value,
+            target_context=request.target.context,
+            purpose=request.purpose.value,
+            relationship=request.relationship.value,
+            depth=request.depth.value,
+            sensitive_consent=request.sensitive_consent,
+            sensitive_scope=scope.value,
+            jurisdiction=request.jurisdiction,
+            search_provider=search_provider_name,
+            llm_provider=request.llm_provider,
+            status=SessionStatus.RUNNING.value,
+            config_snapshot=self._config.model_dump(mode="json"),
+            budget_snapshot=dict(budget.snapshot()),
+            summary={},
+            created_at=created_at,
+            started_at=created_at,
+        )
+        self._storage.add_session(session_row)
+        self._storage.add_consent(
+            ConsentRow(
+                id=new_id("con"),
+                session_id=session_id,
+                sensitive_discovery=request.sensitive_consent,
+                scope=scope.value,
+                external_llm_sensitive=False,
+                jurisdiction=request.jurisdiction,
+                policy_profile=POLICY_PROFILE,
+            )
+        )
+        self._storage.add_audit_event(
+            "session_started",
+            session_id=session_id,
+            details={
+                "target_kind": request.target.kind.value,
+                "purpose": request.purpose.value,
+                "relationship": request.relationship.value,
+                "depth": request.depth.value,
+                "sensitive_consent": request.sensitive_consent,
+                "sensitive_scope": scope.value,
+                "policy_profile": POLICY_PROFILE,
+                "search_provider": search_provider_name,
+            },
+        )
+        logger.info(
+            "Session %s started (%s/%s, depth=%s, scope=%s, provider=%s)",
+            session_id,
+            request.target.kind.value,
+            request.purpose.value,
+            request.depth.value,
+            scope.value,
+            search_provider_name,
+        )
+
+        seen_canonical: set[str] = set()
+        try:
+            for planned_query in planned:
+                if not budget.can_query():
+                    hit_limit = True
+                    break
+                budget.consume_query()
+                stats["queries_run"] += 1
+                query_id = new_id("qry")
+                self._storage.add_query(
+                    QueryRow(
+                        id=query_id,
+                        session_id=session_id,
+                        query_text=planned_query.text,
+                        family=planned_query.family,
+                        status=QueryStatus.PENDING.value,
+                        provider=search_provider_name,
+                    )
+                )
+                started = time.monotonic()
+                try:
+                    response = await self._search.search(
+                        planned_query.text, max_results=preset.max_results_per_query
+                    )
+                except ProviderError as exc:
+                    latency_ms = int((time.monotonic() - started) * 1000)
+                    had_query_errors = True
+                    self._log_call(
+                        session_id=session_id,
+                        provider=search_provider_name,
+                        kind=ProviderKind.SEARCH,
+                        status="failed",
+                        latency_ms=latency_ms,
+                        error=str(exc),
+                    )
+                    self._storage.update_query(
+                        query_id,
+                        status=QueryStatus.FAILED.value,
+                        error=str(exc),
+                        finished_at=utcnow(),
+                    )
+                    logger.warning("Search query failed: %s", exc)
+                    if isinstance(exc, (ProviderAuthError, ProviderQuotaError)):
+                        status = SessionStatus.FAILED
+                        error_message = str(exc)
+                        break
+                    continue
+                latency_ms = int((time.monotonic() - started) * 1000)
+                hits = list(response.hits[: preset.max_results_per_query])
+                self._log_call(
+                    session_id=session_id,
+                    provider=search_provider_name,
+                    kind=ProviderKind.SEARCH,
+                    status="ok",
+                    latency_ms=latency_ms,
+                    units=float(len(hits)),
+                )
+                self._storage.update_query(
+                    query_id,
+                    status=QueryStatus.DONE.value,
+                    result_count=len(hits),
+                    finished_at=utcnow(),
+                )
+                stats["search_hits"] += len(hits)
+
+                page_budget_exhausted = False
+                for hit in hits:
+                    canonical_url = canonicalize_url(hit.url)
+                    if not canonical_url or canonical_url in seen_canonical:
+                        continue
+                    seen_canonical.add(canonical_url)
+                    if not budget.can_fetch_page():
+                        hit_limit = True
+                        page_budget_exhausted = True
+                        break
+                    budget.consume_page()
+                    stats["pages_attempted"] += 1
+                    await self._process_hit(
+                        session_id=session_id,
+                        hit=hit,
+                        canonical_url=canonical_url,
+                        scope=scope,
+                        stats=stats,
+                    )
+                if page_budget_exhausted:
+                    break
+
+            if status is SessionStatus.COMPLETED and (hit_limit or had_query_errors):
+                status = SessionStatus.PARTIAL
+        except Exception as exc:
+            logger.exception("Session %s failed unexpectedly", session_id)
+            finished_at = utcnow()
+            self._storage.update_session(
+                session_id,
+                status=SessionStatus.FAILED.value,
+                finished_at=finished_at,
+                error=f"{type(exc).__name__}: {exc}",
+                budget_snapshot=dict(budget.snapshot()),
+            )
+            self._storage.add_audit_event(
+                "session_failed",
+                session_id=session_id,
+                details={"error_type": type(exc).__name__},
+            )
+            raise
+
+        finished_at = utcnow()
+        summary = RunSummary(
+            session_id=session_id,
+            status=status,
+            queries_planned=len(planned),
+            queries_run=stats["queries_run"],
+            search_hits=stats["search_hits"],
+            pages_attempted=stats["pages_attempted"],
+            sources_extracted=stats["sources_extracted"],
+            sources_blocked_robots=stats["sources_blocked_robots"],
+            sources_blocked_policy=stats["sources_blocked_policy"],
+            sources_failed=stats["sources_failed"],
+            sensitive_findings=stats["sensitive_findings"],
+            redactions=stats["redactions"],
+            hit_limit=hit_limit,
+            error=error_message,
+        )
+        summary_dict = asdict(summary)
+        summary_dict["status"] = status.value
+        summary_dict["budget"] = budget.snapshot()
+        summary_dict["policy_profile"] = POLICY_PROFILE
+        self._storage.update_session(
+            session_id,
+            status=status.value,
+            finished_at=finished_at,
+            error=error_message,
+            summary=summary_dict,
+            budget_snapshot=dict(budget.snapshot()),
+        )
+        self._storage.add_audit_event(
+            "session_finished",
+            session_id=session_id,
+            details={
+                "status": status.value,
+                "queries_run": stats["queries_run"],
+                "sources_extracted": stats["sources_extracted"],
+                "sensitive_findings": stats["sensitive_findings"],
+                "redactions": stats["redactions"],
+                "hit_limit": hit_limit,
+            },
+        )
+        logger.info(
+            "Session %s finished: %s (%d queries, %d sources extracted)",
+            session_id,
+            status.value,
+            stats["queries_run"],
+            stats["sources_extracted"],
+        )
+        return summary

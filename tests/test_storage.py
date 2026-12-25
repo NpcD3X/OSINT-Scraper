@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+from __future__ import annotations
+
+import stat
+from pathlib import Path
+
+import pytest
+
+from osint_scraper.domain.models import utcnow
+from osint_scraper.errors import StorageError
+from osint_scraper.storage.blobs import BlobStore
+from osint_scraper.storage.database import SCHEMA_VERSION, Database
+from osint_scraper.storage.models import (
+    AuditEventRow,
+    ConsentRow,
+    FindingRow,
+    LeadRow,
+    ProviderCallRow,
+    QueryRow,
+    SessionRow,
+    SourceRow,
+)
+from osint_scraper.storage.repository import Storage
+
+
+def _session(session_id: str = "ses_test") -> SessionRow:
+    return SessionRow(
+        id=session_id,
+        target_kind="person",
+        target_value="Jane Doe",
+        purpose="personal_audit",
+        relationship="self",
+        depth="quick",
+        sensitive_consent=False,
+        sensitive_scope="none",
+        jurisdiction="GDPR",
+        status="running",
+    )
+
+
+def test_database_schema_and_permissions(tmp_path: Path) -> None:
+    db_path = tmp_path / "data" / "osint.sqlite3"
+    database = Database(db_path)
+    try:
+        with database.engine.connect() as connection:
+            version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
+            journal = connection.exec_driver_sql("PRAGMA journal_mode").scalar_one()
+            foreign_keys = connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one()
+        assert version == SCHEMA_VERSION
+        assert str(journal).lower() == "wal"
+        assert foreign_keys == 1
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
+    finally:
+        database.close()
+
+
+def test_session_crud_and_cascade_delete(storage: Storage) -> None:
+    storage.add_session(_session())
+    storage.update_session("ses_test", status="completed", summary={"x": 1})
+    row = storage.get_session("ses_test")
+    assert row is not None
+    assert row.status == "completed"
+    assert row.summary == {"x": 1}
+    assert [s.id for s in storage.list_sessions()] == ["ses_test"]
+
+    storage.add_consent(
+        ConsentRow(
+            id="con_1",
+            session_id="ses_test",
+            sensitive_discovery=False,
+            scope="none",
+            jurisdiction="GDPR",
+            policy_profile="strict",
+        )
+    )
+    storage.add_query(
+        QueryRow(
+            id="qry_1",
+            session_id="ses_test",
+            query_text='"Jane Doe"',
+            family="identity",
+            status="pending",
+        )
+    )
+    storage.update_query("qry_1", status="done", result_count=2)
+    assert storage.list_queries("ses_test")[0].result_count == 2
+
+    storage.add_source(
+        SourceRow(
+            id="src_1",
+            session_id="ses_test",
+            url="https://example.com/a",
+            canonical_url="https://example.com/a",
+            domain="example.com",
+            status="extracted",
+            text_hash="a" * 64,
+            raw_hash="b" * 64,
+        )
+    )
+    storage.add_finding(
+        FindingRow(
+            id="fnd_1",
+            session_id="ses_test",
+            source_id="src_1",
+            category="sensitive_personal",
+            sensitivity="restricted",
+            text="jane@example.com",
+            verification_status="directly_supported",
+        )
+    )
+    storage.add_lead(
+        LeadRow(
+            id="led_1",
+            session_id="ses_test",
+            source_id="src_1",
+            kind="email",
+            value_normalized="jane@example.com",
+            value_display="jane@example.com",
+            status="new",
+        )
+    )
+    storage.add_provider_call(
+        ProviderCallRow(id="cal_1", session_id="ses_test", provider="tavily", kind="search", status="ok")
+    )
+    storage.add_audit_event("test_event", session_id="ses_test", details={"k": "v"})
+
+    assert storage.get_consent("ses_test") is not None
+    assert len(storage.list_sources("ses_test")) == 1
+    assert len(storage.list_findings("ses_test")) == 1
+    assert len(storage.list_leads("ses_test")) == 1
+    assert len(storage.list_provider_calls("ses_test")) == 1
+    assert len(storage.list_audit_events("ses_test")) == 1
+    assert storage.source_hashes("ses_test") == {"a" * 64, "b" * 64}
+    assert storage.referenced_hashes() == {"a" * 64, "b" * 64}
+
+    assert storage.delete_session("ses_test") is True
+    assert storage.get_session("ses_test") is None
+    assert storage.list_queries("ses_test") == []
+    assert storage.list_sources("ses_test") == []
+    assert storage.list_findings("ses_test") == []
+    assert storage.list_leads("ses_test") == []
+    assert storage.list_provider_calls("ses_test") == []
+    assert storage.list_audit_events("ses_test") == []
+    assert storage.get_consent("ses_test") is None
+    assert storage.delete_session("ses_test") is False
+
+
+def test_update_unknown_session_raises(storage: Storage) -> None:
+    with pytest.raises(KeyError):
+        storage.update_session("missing", status="failed")
+    storage.add_session(_session())
+    with pytest.raises(AttributeError):
+        storage.update_session("ses_test", nonexistent=1)
+
+
+def test_blob_store_roundtrip_and_permissions(blobs: BlobStore) -> None:
+    text = "hello evidence\nline two"
+    digest = blobs.put_text(text)
+    assert len(digest) == 64
+    assert blobs.put_text(text) == digest  # deduplicated
+    assert blobs.exists(digest) is True
+    assert blobs.get_text(digest) == text
+    path = blobs.path_for(digest)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.read_bytes()[:2] == b"\x1f\x8b"  # gzip magic
+    assert blobs.delete(digest) is True
+    assert blobs.exists(digest) is False
+    assert blobs.delete(digest) is False
+
+
+def test_blob_store_integrity_errors(blobs: BlobStore) -> None:
+    digest = blobs.put_text("tamper me")
+    path = blobs.path_for(digest)
+    path.write_bytes(b"not gzip")
+    with pytest.raises(StorageError):
+        blobs.get_text(digest)
+    with pytest.raises(StorageError):
+        blobs.get_text("../../etc/passwd")
+    with pytest.raises(StorageError):
+        blobs.get_text("0" * 64)
+
+
+def test_database_rejects_future_schema(tmp_path: Path) -> None:
+    db_path = tmp_path / "future.sqlite3"
+    database = Database(db_path)
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql("PRAGMA user_version = 99")
+    database.close()
+    with pytest.raises(RuntimeError):
+        Database(db_path)
+
+
+def test_audit_event_defaults() -> None:
+    row = AuditEventRow(event="x")
+    assert row.event == "x"
+    assert utcnow() is not None

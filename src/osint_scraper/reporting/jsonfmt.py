@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Versioned JSON report rendering."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from osint_scraper import __version__
+from osint_scraper.reporting.builder import ReportData
+
+REPORT_SCHEMA_VERSION = "report-v1"
+
+
+def _iso(value: object) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return str(value.isoformat())
+    return str(value)
+
+
+def report_to_dict(report: ReportData) -> dict[str, Any]:
+    session = report.session
+    consent = report.consent
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "tool": {"name": "osint-scraper", "version": __version__},
+        "generated_at": report.generated_at.isoformat(),
+        "include_sensitive": report.include_sensitive,
+        "session": {
+            "id": session.id,
+            "target_kind": session.target_kind,
+            "target_value": session.target_value,
+            "target_context": session.target_context,
+            "purpose": session.purpose,
+            "relationship": session.relationship,
+            "depth": session.depth,
+            "status": session.status,
+            "jurisdiction": session.jurisdiction,
+            "sensitive_consent": session.sensitive_consent,
+            "sensitive_scope": session.sensitive_scope,
+            "search_provider": session.search_provider,
+            "llm_provider": session.llm_provider,
+            "created_at": _iso(session.created_at),
+            "started_at": _iso(session.started_at),
+            "finished_at": _iso(session.finished_at),
+            "error": session.error,
+            "summary": session.summary or {},
+            "budget": session.budget_snapshot or {},
+        },
+        "consent": None
+        if consent is None
+        else {
+            "id": consent.id,
+            "sensitive_discovery": consent.sensitive_discovery,
+            "scope": consent.scope,
+            "external_llm_sensitive": consent.external_llm_sensitive,
+            "jurisdiction": consent.jurisdiction,
+            "policy_profile": consent.policy_profile,
+            "created_at": _iso(consent.created_at),
+        },
+        "queries": [
+            {
+                "id": q.id,
+                "query": q.query_text,
+                "family": q.family,
+                "status": q.status,
+                "provider": q.provider,
+                "result_count": q.result_count,
+                "error": q.error,
+                "created_at": _iso(q.created_at),
+                "finished_at": _iso(q.finished_at),
+            }
+            for q in report.queries
+        ],
+        "sources": [
+            {
+                "id": s.id,
+                "url": s.url,
+                "canonical_url": s.canonical_url,
+                "final_url": s.final_url,
+                "domain": s.domain,
+                "title": s.title,
+                "author": s.author,
+                "published_at": s.published_at,
+                "site_name": s.site_name,
+                "status": s.status,
+                "status_code": s.status_code,
+                "error": s.error,
+                "extraction_provider": s.extraction_provider,
+                "content_type": s.content_type,
+                "text_hash": s.text_hash,
+                "raw_hash": s.raw_hash,
+                "byte_size": s.byte_size,
+                "redaction_count": s.redaction_count,
+                "fetched_at": _iso(s.fetched_at),
+            }
+            for s in report.sources
+        ],
+        "findings": [
+            {
+                "id": f.id,
+                "source_id": f.source_id,
+                "category": f.category,
+                "sensitivity": f.sensitivity,
+                "text": f.text,
+                "redacted": f.redacted,
+                "confidence": f.confidence,
+                "verification_status": f.verification_status,
+                "evidence_span_start": f.evidence_span_start,
+                "evidence_span_end": f.evidence_span_end,
+            }
+            for f in report.findings
+        ],
+    }
+
+
+def render_json(report: ReportData) -> str:
+    return json.dumps(report_to_dict(report), indent=2, ensure_ascii=False) + "\n"
