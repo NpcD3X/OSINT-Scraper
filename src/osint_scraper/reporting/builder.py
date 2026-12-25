@@ -15,6 +15,7 @@ from osint_scraper.storage.models import (
     FindingRow,
     IdentityLinkRow,
     QueryRow,
+    RemediationRow,
     SessionRow,
     SourceRow,
 )
@@ -59,6 +60,7 @@ class ReportData:
     identity_clusters: list[IdentityCluster]
     source_reliability: dict[str, SourceReliability]
     contradictions: list[Contradiction]
+    remediation_items: list[RemediationRow]
     include_sensitive: bool
     generated_at: datetime
 
@@ -131,6 +133,7 @@ def build_report(
         identity_clusters=confirmed_clusters(sources, identity_links),
         source_reliability=source_reliability,
         contradictions=contradictions,
+        remediation_items=storage.list_remediation_items(session_id),
         include_sensitive=can_include,
         generated_at=datetime.now(UTC),
     )

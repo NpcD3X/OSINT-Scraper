@@ -18,6 +18,32 @@ from osint_scraper.security.secrets import SecretStore, env_var_names
 def test_env_var_names() -> None:
     assert env_var_names("tavily") == ("OSINT_SCRAPER_TAVILY_API_KEY", "TAVILY_API_KEY")
     assert env_var_names("custom") == ("OSINT_SCRAPER_CUSTOM_API_KEY",)
+    assert env_var_names("tinysearch")[0] == "OSINT_SCRAPER_TINYFISH_API_KEY"
+    assert "TINYFISH_API_KEY" in env_var_names("tinysearch")
+    assert env_var_names("tinyfetch")[0] == "OSINT_SCRAPER_TINYFISH_API_KEY"
+    assert "TINYFISH_API_KEY" in env_var_names("tinyfetch")
+
+
+def test_tinyfish_key_shared_between_search_and_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    env_store = SecretStore(environ={"TINYFISH_API_KEY": "tf-shared"}, use_keyring=False)
+    assert env_store.get("tinysearch") == "tf-shared"
+    assert env_store.get("tinyfetch") == "tf-shared"
+
+    stored: dict[tuple[str, str], str] = {}
+
+    def fake_set(service: str, user: str, value: str) -> None:
+        stored[(service, user)] = value
+
+    def fake_get(service: str, user: str) -> str | None:
+        return stored.get((service, user))
+
+    monkeypatch.setattr(keyring, "set_password", fake_set)
+    monkeypatch.setattr(keyring, "get_password", fake_get)
+    store = SecretStore(environ={})
+    store.set("tinysearch", "tf-keyring-key")
+    assert stored == {("osint-scraper", "tinyfish"): "tf-keyring-key"}
+    assert store.get("tinyfetch") == "tf-keyring-key"
+    assert store.source("tinysearch") == "keyring"
 
 
 def test_env_precedence_and_source(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,10 +9,11 @@ import pytest
 from typer.testing import CliRunner
 
 from osint_scraper.cli.app import app
+from osint_scraper.cli.commands import remediation as remediation_mod
 from osint_scraper.cli.commands import research as research_mod
 from osint_scraper.config.paths import AppPaths
 from osint_scraper.config.settings import AppConfig, load_config, save_config
-from osint_scraper.providers.base import SearchHit
+from osint_scraper.providers.base import ExtractedDocument, SearchHit
 from osint_scraper.providers.extract.http import DirectHttpExtractor
 from osint_scraper.providers.search.mock import MockSearchProvider
 from osint_scraper.storage.database import Database
@@ -753,6 +754,121 @@ def test_identity_cli_review_flow(cli_env: AppPaths, monkeypatch: pytest.MonkeyP
     result = runner.invoke(app, ["identity", "confirm", "lnk_missing"])
     assert result.exit_code == 1
     assert "No identity link with id" in _output(result)
+
+
+def test_remediation_cli_flow(cli_env: AppPaths, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_providers(monkeypatch, page=PAGE)
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-dummy-key")
+
+    result = runner.invoke(
+        app,
+        [
+            "research",
+            "--target",
+            "Alice Example",
+            "--type",
+            "person",
+            "--purpose",
+            "personal_audit",
+            "--relationship",
+            "self",
+            "--depth",
+            "quick",
+            "--sensitive-consent",
+            "yes",
+        ],
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Remediation (privacy exposures)" in text
+
+    storage = _db(cli_env)
+    session = storage.list_sessions()[0]
+    items = storage.list_remediation_items(session.id)
+    assert len(items) == 2
+    assert session.summary["remediation_items_created"] == 2
+    item = items[0]
+
+    result = runner.invoke(app, ["remediation", "list", session.id])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert item.id in text
+    assert "identified" in text
+    assert "https://example.com/alice" in text
+
+    result = runner.invoke(app, ["remediation", "show", item.id])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Removal guidance" in text
+    assert "Request draft" in text
+    assert "https://example.com/alice" in text
+    assert "remediation recheck" in text
+    assert "alice@example.com" not in text  # drafts contain placeholders, not raw PII
+
+    result = runner.invoke(
+        app, ["remediation", "status", item.id, "submitted", "--note", "sent by email"]
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "now 'submitted'" in text
+    stored_item = storage.get_remediation_item(item.id)
+    assert stored_item is not None
+    assert stored_item.status == "submitted"
+    assert stored_item.notes == "sent by email"
+    assert stored_item.submitted_at is not None
+
+    result = runner.invoke(app, ["remediation", "status", item.id, "verified_removed"])
+    assert result.exit_code == 1
+    assert "verified_removed can only be set" in _output(result)
+    assert storage.get_remediation_item(item.id).status == "submitted"  # type: ignore[union-attr]
+
+    class _FakeHttpExtractor:
+        def __init__(self, settings) -> None:
+            self.calls = 0
+
+        async def extract(self, url: str) -> ExtractedDocument:
+            self.calls += 1
+            return ExtractedDocument(
+                url=url,
+                final_url=url,
+                title="Page",
+                author=None,
+                published_at=None,
+                site_name=None,
+                description=None,
+                text="This page no longer contains the contact details.",
+                content_type="text/html",
+                status_code=200,
+                extraction_provider="http",
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        remediation_mod, "DirectHttpExtractor", lambda settings: _FakeHttpExtractor(settings)
+    )
+    result = runner.invoke(app, ["remediation", "recheck", item.id])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "verified_removed" in text
+    assert "not a guarantee" in text
+    rechecked = storage.get_remediation_item(item.id)
+    assert rechecked is not None
+    assert rechecked.status == "verified_removed"
+    assert rechecked.last_checked_at is not None
+    assert storage.list_audit_events(session.id)[-1].event == "remediation_rechecked"
+
+    result = runner.invoke(app, ["remediation", "generate", session.id])
+    assert result.exit_code == 0
+    assert "No new remediation items" in _output(result)
+
+    result = runner.invoke(app, ["remediation", "show", "rem_missing"])
+    assert result.exit_code == 1
+    assert "No remediation item" in _output(result)
+
+    result = runner.invoke(app, ["remediation", "recheck", "rem_missing"])
+    assert result.exit_code == 1
 
 
 def test_research_interactive_llm_selection_without_egress_consent_needed(

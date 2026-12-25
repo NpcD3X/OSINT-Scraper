@@ -231,10 +231,14 @@ def test_migration_002_upgrades_v1_findings_table(tmp_path: Path) -> None:
             identity_table = sql.exec_driver_sql(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='identity_links'"
             ).first()
+            remediation_table = sql.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='remediation_items'"
+            ).first()
     finally:
         database.close()
-    assert version == SCHEMA_VERSION == 3
+    assert version == SCHEMA_VERSION == 4
     assert identity_table is not None
+    assert remediation_table is not None
     assert {
         "evidence_quote",
         "extraction_method",

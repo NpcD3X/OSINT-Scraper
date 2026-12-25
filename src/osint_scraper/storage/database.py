@@ -87,10 +87,46 @@ def _migration_003(connection: Connection) -> None:
     )
 
 
+def _migration_004(connection: Connection) -> None:
+    """Add the remediation_items table (idempotent for fresh databases)."""
+    exists = connection.exec_driver_sql(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='remediation_items'"
+    ).first()
+    if exists is not None:
+        return
+    connection.exec_driver_sql(
+        """
+        CREATE TABLE remediation_items (
+            id VARCHAR(32) NOT NULL PRIMARY KEY,
+            session_id VARCHAR(32) NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            finding_id VARCHAR(32) NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+            source_id VARCHAR(32) REFERENCES sources(id) ON DELETE CASCADE,
+            exposure_type VARCHAR(32) NOT NULL,
+            status VARCHAR(24) NOT NULL DEFAULT 'identified',
+            notes TEXT,
+            request_draft TEXT,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL,
+            submitted_at DATETIME,
+            last_checked_at DATETIME
+        )
+        """
+    )
+    connection.exec_driver_sql(
+        "CREATE UNIQUE INDEX uq_remediation_session_finding ON remediation_items "
+        "(session_id, finding_id)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX ix_remediation_session_status ON remediation_items "
+        "(session_id, status)"
+    )
+
+
 MIGRATIONS: list[Callable[[Connection], None]] = [
     _migration_001,
     _migration_002,
     _migration_003,
+    _migration_004,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

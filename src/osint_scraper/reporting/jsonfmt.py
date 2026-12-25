@@ -150,6 +150,23 @@ def report_to_dict(report: ReportData) -> dict[str, Any]:
                 contradiction.as_dict() for contradiction in report.contradictions
             ],
         },
+        "remediation": [
+            {
+                "id": item.id,
+                "session_id": item.session_id,
+                "finding_id": item.finding_id,
+                "source_id": item.source_id,
+                "exposure_type": item.exposure_type,
+                "status": item.status,
+                "notes": item.notes,
+                "request_draft": item.request_draft,
+                "created_at": _iso(item.created_at),
+                "updated_at": _iso(item.updated_at),
+                "submitted_at": _iso(item.submitted_at),
+                "last_checked_at": _iso(item.last_checked_at),
+            }
+            for item in report.remediation_items
+        ],
     }
 
 

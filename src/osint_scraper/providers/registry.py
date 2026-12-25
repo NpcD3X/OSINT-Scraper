@@ -18,9 +18,11 @@ from osint_scraper.providers.errors import (
     ProviderUnsupportedError,
 )
 from osint_scraper.providers.extract.http import DirectHttpExtractor
+from osint_scraper.providers.extract.tinyfish import TinyFishExtractor
 from osint_scraper.providers.llm.ollama import OllamaProvider
 from osint_scraper.providers.llm.openrouter import OpenRouterProvider
 from osint_scraper.providers.search.tavily import TavilySearchProvider
+from osint_scraper.providers.search.tinysearch import TinySearchProvider
 from osint_scraper.security.secrets import SecretStore
 
 
@@ -28,7 +30,9 @@ def provider_infos() -> list[ProviderInfo]:
     """Publicly listed providers, in display order."""
     return [
         TavilySearchProvider.info,
+        TinySearchProvider.info,
         DirectHttpExtractor.info,
+        TinyFishExtractor.info,
         OpenRouterProvider.info,
         OllamaProvider.info,
     ]
@@ -107,6 +111,21 @@ def build_search_provider(
             base_url=settings.base_url,
             timeout_seconds=timeout,
         )
+    if name == "tinysearch":
+        api_key = secrets.get("tinysearch")
+        if not api_key:
+            names = " or ".join(TinySearchProvider.info.env_vars)
+            raise ProviderNotConfiguredError(
+                f"TinyFish API key is not configured. Set {names} or run "
+                "`osint-scraper providers set-key tinysearch`."
+            )
+        options = settings.options
+        timeout = float(options.get("timeout_seconds", 30.0))
+        return TinySearchProvider(
+            api_key,
+            base_url=settings.base_url,
+            timeout_seconds=timeout,
+        )
     raise ProviderUnsupportedError(f"No search adapter is implemented for {name!r} yet.")
 
 
@@ -123,6 +142,24 @@ def build_extraction_provider(
         raise ProviderNotConfiguredError(f"Provider {name!r} is disabled.")
     if name == "http":
         return DirectHttpExtractor(config.research.http)
+    if name == "tinyfetch":
+        api_key = secrets.get("tinyfetch")
+        if not api_key:
+            names = " or ".join(TinyFishExtractor.info.env_vars)
+            raise ProviderNotConfiguredError(
+                f"TinyFish API key is not configured. Set {names} or run "
+                "`osint-scraper providers set-key tinyfetch`."
+            )
+        options = settings.options
+        timeout = float(options.get("timeout_seconds", 150.0))
+        raw_timeout = options.get("per_url_timeout_ms")
+        per_url_timeout = int(raw_timeout) if raw_timeout is not None else None
+        return TinyFishExtractor(
+            api_key,
+            base_url=settings.base_url,
+            timeout_seconds=timeout,
+            per_url_timeout_ms=per_url_timeout,
+        )
     raise ProviderUnsupportedError(f"No extraction adapter is implemented for {name!r} yet.")
 
 

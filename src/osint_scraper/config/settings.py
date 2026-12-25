@@ -64,6 +64,7 @@ class ResearchSettings(BaseModel):
 
     concurrency: int = Field(default=4, ge=1, le=32)
     search_fallback: list[str] = Field(default_factory=list)
+    extraction_fallback_min_chars: int = Field(default=200, ge=0, le=100_000)
     retry: RetrySettings = Field(default_factory=RetrySettings)
     http: HttpSettings = Field(default_factory=HttpSettings)
     depth_presets: dict[str, DepthSettings] = Field(
@@ -174,7 +175,15 @@ def default_provider_settings() -> dict[str, ProviderSettings]:
             enabled=True,
             base_url="https://api.tavily.com",
         ),
+        "tinysearch": ProviderSettings(
+            enabled=True,
+            base_url="https://api.search.tinyfish.ai",
+        ),
         "http": ProviderSettings(enabled=True, pricing=ProviderPricing(per_call_usd=0.0)),
+        "tinyfetch": ProviderSettings(
+            enabled=True,
+            base_url="https://api.fetch.tinyfish.ai",
+        ),
         "openrouter": ProviderSettings(
             enabled=True,
             base_url="https://openrouter.ai/api/v1",

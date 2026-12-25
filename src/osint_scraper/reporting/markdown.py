@@ -91,6 +91,7 @@ def render_markdown(report: ReportData) -> str:
             "single_source_claims",
             "corroborated_claims",
             "conflicting_claims",
+            "remediation_items_created",
             "hit_limit",
         ):
             if key in summary and summary[key] is not None:
@@ -219,6 +220,27 @@ def render_markdown(report: ReportData) -> str:
             )
     else:
         lines.append("_No identity links were proposed._")
+    lines.append("")
+
+    lines.append("## Remediation")
+    lines.append("")
+    if report.remediation_items:
+        lines.append(
+            "_Removal requests are drafts only; OSINT-Scraper does not send them. A "
+            "submitted request is not proof of removal — only `remediation recheck` can set "
+            "`verified_removed` for the checked source URL._"
+        )
+        lines.append("")
+        lines.append("| Item ID | Status | Exposure | Source URL | Notes |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for item in report.remediation_items:
+            rem_source = sources_by_id.get(item.source_id or "")
+            lines.append(
+                f"| {_cell(item.id)} | {_cell(item.status)} | {_cell(item.exposure_type)} | "
+                f"{_cell(rem_source.url if rem_source is not None else '-')} | {_cell(item.notes)} |"
+            )
+    else:
+        lines.append("_No remediation items._")
     lines.append("")
 
     lines.append("## Notes and limitations")

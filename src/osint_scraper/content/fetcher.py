@@ -292,6 +292,24 @@ class SafeFetcher:
 
         raise FetchFailed("Too many redirects")  # pragma: no cover - loop guard
 
+    async def check_policy(self, url: str) -> None:
+        """Validate a URL against the same public-IP and robots policy without fetching it.
+
+        Used before handing a URL to an optional third-party extraction
+        fallback so policy-blocked URLs are never sent to that provider.
+        Raises :class:`FetchBlocked` when the URL is not permitted.
+        """
+        try:
+            safe = validate_url(url)
+        except URLSafetyError as exc:
+            raise FetchBlocked(str(exc), kind="policy") from exc
+        try:
+            await resolve_and_validate(safe, self._resolver)
+        except URLSafetyError as exc:
+            raise FetchBlocked(str(exc), kind="policy") from exc
+        if not await self._allowed_by_robots(safe):
+            raise FetchBlocked(f"Blocked by robots.txt: {safe.url}", kind="robots")
+
     async def fetch_page(self, url: str) -> FetchResponse:
         """Fetch an allowed public page and return decoded text."""
         try:

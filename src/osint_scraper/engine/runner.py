@@ -64,6 +64,7 @@ from osint_scraper.providers.errors import (
     ProviderTransientError,
 )
 from osint_scraper.providers.resilience import CircuitBreaker, compute_backoff_delay
+from osint_scraper.remediation.service import generate_remediation_items
 from osint_scraper.storage.blobs import BlobStore
 from osint_scraper.storage.models import (
     ConsentRow,
@@ -113,6 +114,7 @@ class RunSummary:
     single_source_claims: int = 0
     corroborated_claims: int = 0
     conflicting_claims: int = 0
+    remediation_items_created: int = 0
     hit_limit: bool = False
     error: str | None = None
 
@@ -722,6 +724,7 @@ class ResearchRunner:
             "single_source_claims": 0,
             "corroborated_claims": 0,
             "conflicting_claims": 0,
+            "remediation_items_created": 0,
         }
         hit_limit = False
         had_query_errors = False
@@ -939,6 +942,11 @@ class ResearchRunner:
                         finding.id, verification_status=new_status
                     )
 
+            # Privacy-exposure remediation items (sensitive findings only).
+            if scope is SensitiveScope.FULL:
+                created_items = generate_remediation_items(self._storage, session_id)
+                stats["remediation_items_created"] = len(created_items)
+
             cost_limit_reached = cost_limit_reached or budget.cost_cap_reached
             if status is SessionStatus.COMPLETED and (hit_limit or had_query_errors):
                 status = SessionStatus.PARTIAL
@@ -988,6 +996,7 @@ class ResearchRunner:
             single_source_claims=stats["single_source_claims"],
             corroborated_claims=stats["corroborated_claims"],
             conflicting_claims=stats["conflicting_claims"],
+            remediation_items_created=stats["remediation_items_created"],
             hit_limit=hit_limit,
             error=error_message,
         )
@@ -1022,6 +1031,7 @@ class ResearchRunner:
                 "identity_links_proposed": stats["identity_links_proposed"],
                 "corroborated_claims": stats["corroborated_claims"],
                 "conflicting_claims": stats["conflicting_claims"],
+                "remediation_items_created": stats["remediation_items_created"],
                 "hit_limit": hit_limit,
             },
         )

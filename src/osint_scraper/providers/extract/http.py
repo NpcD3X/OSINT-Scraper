@@ -39,6 +39,10 @@ class DirectHttpExtractor:
     ) -> None:
         self._fetcher = SafeFetcher(settings, resolver=resolver, transport=transport)
 
+    async def check_policy(self, url: str) -> None:
+        """Validate URL/SSRF/robots policy without fetching the page."""
+        await self._fetcher.check_policy(url)
+
     async def extract(self, url: str) -> ExtractedDocument:
         response = await self._fetcher.fetch_page(url)
         main_type = response.content_type.split(";", 1)[0].strip().lower()

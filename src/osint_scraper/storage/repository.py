@@ -17,6 +17,7 @@ from osint_scraper.storage.models import (
     LeadRow,
     ProviderCallRow,
     QueryRow,
+    RemediationRow,
     SessionRow,
     SourceRow,
 )
@@ -134,6 +135,14 @@ class Storage:
             )
             return list(session.scalars(stmt))
 
+    def get_source(self, source_id: str) -> SourceRow | None:
+        with self.database.session() as session:
+            return session.get(SourceRow, source_id)
+
+    def get_finding(self, finding_id: str) -> FindingRow | None:
+        with self.database.session() as session:
+            return session.get(FindingRow, finding_id)
+
     def add_finding(self, row: FindingRow) -> None:
         with self.database.session() as session:
             session.add(row)
@@ -211,6 +220,34 @@ class Storage:
             for key, value in fields.items():
                 if not hasattr(row, key):
                     raise AttributeError(f"Unknown identity link field: {key}")
+                setattr(row, key, value)
+
+    # -- remediation -------------------------------------------------------------
+    def add_remediation_item(self, row: RemediationRow) -> None:
+        with self.database.session() as session:
+            session.add(row)
+
+    def get_remediation_item(self, item_id: str) -> RemediationRow | None:
+        with self.database.session() as session:
+            return session.get(RemediationRow, item_id)
+
+    def list_remediation_items(self, session_id: str) -> list[RemediationRow]:
+        with self.database.session() as session:
+            stmt = (
+                select(RemediationRow)
+                .where(RemediationRow.session_id == session_id)
+                .order_by(RemediationRow.created_at, RemediationRow.id)
+            )
+            return list(session.scalars(stmt))
+
+    def update_remediation_item(self, item_id: str, **fields: Any) -> None:
+        with self.database.session() as session:
+            row = session.get(RemediationRow, item_id)
+            if row is None:
+                raise KeyError(f"Unknown remediation item: {item_id}")
+            for key, value in fields.items():
+                if not hasattr(row, key):
+                    raise AttributeError(f"Unknown remediation field: {key}")
                 setattr(row, key, value)
 
     # -- blobs ----------------------------------------------------------------

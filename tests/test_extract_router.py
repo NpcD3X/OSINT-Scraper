@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+from __future__ import annotations
+
+import pytest
+
+from osint_scraper.content.extract import ExtractionError
+from osint_scraper.content.fetcher import (
+    FetchBlocked,
+    FetchFailed,
+    FetchUnsupported,
+)
+from osint_scraper.domain.enums import ProviderKind
+from osint_scraper.providers.base import (
+    ExtractedDocument,
+    ProviderHealth,
+    ProviderInfo,
+)
+from osint_scraper.providers.errors import ProviderTransientError
+from osint_scraper.providers.extract.router import HybridExtractor
+
+URL = "https://example.com/page"
+
+
+def _doc(provider: str, text: str, url: str = URL) -> ExtractedDocument:
+    return ExtractedDocument(
+        url=url,
+        final_url=url,
+        title="Page",
+        author=None,
+        published_at=None,
+        site_name=None,
+        description=None,
+        text=text,
+        content_type="text/html",
+        status_code=200,
+        extraction_provider=provider,
+    )
+
+
+class FakeExtractor:
+    def __init__(
+        self,
+        name: str,
+        outcome: ExtractedDocument | Exception,
+        *,
+        external_egress: bool = False,
+    ) -> None:
+        self.info = ProviderInfo(
+            name=name,
+            kind=ProviderKind.EXTRACTION,
+            title=name,
+            description="test",
+            requires_api_key=False,
+            external_egress=external_egress,
+        )
+        self.outcome = outcome
+        self.calls = 0
+        self.closed = False
+
+    async def extract(self, url: str) -> ExtractedDocument:
+        self.calls += 1
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+    async def health_check(self) -> ProviderHealth:
+        return ProviderHealth(ok=True, message=f"{self.info.name} ok")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class PolicyProbe:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.calls: list[str] = []
+        self._error = error
+
+    async def __call__(self, url: str) -> None:
+        self.calls.append(url)
+        if self._error is not None:
+            raise self._error
+
+
+async def test_short_direct_extraction_uses_fallback() -> None:
+    primary = FakeExtractor("http", _doc("http", "too short"))
+    fallback = FakeExtractor("tinyfetch", _doc("tinyfetch", "x" * 500), external_egress=True)
+    policy = PolicyProbe()
+    router = HybridExtractor(primary, fallback, policy_check=policy, min_chars=200)
+    doc = await router.extract(URL)
+    assert doc.extraction_provider == "tinyfetch"
+    assert primary.calls == 1
+    assert fallback.calls == 1
+    assert policy.calls == [URL]
+    assert router.info.external_egress is True
+    health = await router.health_check()
+    assert health.ok is True
+    assert "tinyfetch" in health.message
+    await router.aclose()
+    assert primary.closed is True
+    assert fallback.closed is True
+
+
+async def test_long_direct_extraction_does_not_call_fallback() -> None:
+    primary = FakeExtractor("http", _doc("http", "x" * 500))
+    fallback = FakeExtractor("tinyfetch", _doc("tinyfetch", "fallback"), external_egress=True)
+    policy = PolicyProbe()
+    router = HybridExtractor(primary, fallback, policy_check=policy, min_chars=200)
+    doc = await router.extract(URL)
+    assert doc.extraction_provider == "http"
+    assert fallback.calls == 0
+    assert policy.calls == []
+    await router.aclose()
+
+
+async def test_policy_and_http_failures_never_fall_back() -> None:
+    for error in (
+        FetchBlocked("robots", kind="robots"),
+        FetchBlocked("private IP", kind="policy"),
+        FetchFailed("HTTP 403", status_code=403),
+    ):
+        primary = FakeExtractor("http", error)
+        fallback = FakeExtractor("tinyfetch", _doc("tinyfetch", "x" * 500), external_egress=True)
+        policy = PolicyProbe()
+        router = HybridExtractor(primary, fallback, policy_check=policy)
+        with pytest.raises(type(error)):
+            await router.extract(URL)
+        assert fallback.calls == 0
+        assert policy.calls == []
+        await router.aclose()
+
+
+async def test_extraction_error_or_unsupported_triggers_fallback() -> None:
+    for primary_error in (
+        ExtractionError("no readable text"),
+        FetchUnsupported("unsupported content type: application/pdf"),
+    ):
+        primary = FakeExtractor("http", primary_error)
+        fallback = FakeExtractor("tinyfetch", _doc("tinyfetch", "x" * 500), external_egress=True)
+        policy = PolicyProbe()
+        router = HybridExtractor(primary, fallback, policy_check=policy)
+        doc = await router.extract(URL)
+        assert doc.extraction_provider == "tinyfetch"
+        assert fallback.calls == 1
+        assert policy.calls == [URL]
+        await router.aclose()
+
+
+async def test_policy_check_failure_blocks_fallback() -> None:
+    primary = FakeExtractor("http", ExtractionError("no text"))
+    fallback = FakeExtractor("tinyfetch", _doc("tinyfetch", "x" * 500), external_egress=True)
+    policy = PolicyProbe(FetchBlocked("Blocked by robots.txt", kind="robots"))
+    router = HybridExtractor(primary, fallback, policy_check=policy)
+    with pytest.raises(FetchBlocked) as excinfo:
+        await router.extract(URL)
+    assert excinfo.value.kind == "robots"
+    assert fallback.calls == 0
+    await router.aclose()
+
+
+async def test_fallback_failure_keeps_short_primary_document() -> None:
+    short = _doc("http", "short but usable")
+    primary = FakeExtractor("http", short)
+    for fallback_error in (
+        ProviderTransientError("TinyFish down"),
+        FetchFailed("TinyFetch error: timeout"),
+        ExtractionError("empty"),
+    ):
+        fallback = FakeExtractor("tinyfetch", fallback_error, external_egress=True)
+        policy = PolicyProbe()
+        router = HybridExtractor(primary, fallback, policy_check=policy, min_chars=200)
+        doc = await router.extract(URL)
+        assert doc is short
+        assert fallback.calls == 1
+        await router.aclose()
+
+
+async def test_fallback_failure_when_primary_failed_raises_fetch_failed() -> None:
+    primary = FakeExtractor("http", ExtractionError("no readable text"))
+    fallback = FakeExtractor(
+        "tinyfetch", ProviderTransientError("TinyFish down"), external_egress=True
+    )
+    router = HybridExtractor(primary, fallback, policy_check=PolicyProbe())
+    with pytest.raises(FetchFailed) as excinfo:
+        await router.extract(URL)
+    assert "TinyFish down" in str(excinfo.value)
+    await router.aclose()
+
+
+async def test_fallback_empty_text_falls_back_to_primary_or_raises() -> None:
+    empty_fallback = FakeExtractor("tinyfetch", _doc("tinyfetch", "   "), external_egress=True)
+    short = _doc("http", "short primary")
+    router = HybridExtractor(
+        FakeExtractor("http", short),
+        empty_fallback,
+        policy_check=PolicyProbe(),
+        min_chars=200,
+    )
+    assert (await router.extract(URL)) is short
+    await router.aclose()
+
+    router = HybridExtractor(
+        FakeExtractor("http", ExtractionError("no text")),
+        FakeExtractor("tinyfetch", _doc("tinyfetch", "  "), external_egress=True),
+        policy_check=PolicyProbe(),
+    )
+    with pytest.raises(ExtractionError):
+        await router.extract(URL)
+    await router.aclose()
+
+
+async def test_without_fallback_primary_behaviour_is_unchanged() -> None:
+    long_doc = _doc("http", "x" * 500)
+    router = HybridExtractor(FakeExtractor("http", long_doc))
+    assert router.info.external_egress is False
+    assert (await router.extract(URL)) is long_doc
+    await router.aclose()
+
+    error = ExtractionError("no text")
+    router = HybridExtractor(FakeExtractor("http", error))
+    with pytest.raises(ExtractionError):
+        await router.extract(URL)
+    await router.aclose()

@@ -28,6 +28,8 @@ from osint_scraper.privacy.policy import (
     resolve_sensitive_scope,
 )
 from osint_scraper.providers.errors import ProviderError
+from osint_scraper.providers.extract.http import DirectHttpExtractor
+from osint_scraper.providers.extract.router import HybridExtractor
 from osint_scraper.providers.registry import (
     build_extraction_provider,
     build_llm_provider,
@@ -125,7 +127,32 @@ async def _execute(runtime: Runtime, request: SessionRequest) -> RunSummary:
             )
             closables.append(fallback_provider)
             fallback_providers.append(fallback_provider)
-        extractor = build_extraction_provider("http", runtime.config, runtime.secrets)
+        primary_extractor = build_extraction_provider(
+            "http", runtime.config, runtime.secrets
+        )
+        tinyfetch_info = get_provider_info("tinyfetch")
+        tinyfetch_ready = (
+            tinyfetch_info is not None
+            and provider_status(tinyfetch_info, runtime.config, runtime.secrets).status
+            == "ready"
+        )
+        if tinyfetch_ready:
+            tinyfetch = build_extraction_provider(
+                "tinyfetch", runtime.config, runtime.secrets
+            )
+            policy_check = (
+                primary_extractor.check_policy
+                if isinstance(primary_extractor, DirectHttpExtractor)
+                else None
+            )
+            extractor: Any = HybridExtractor(
+                primary_extractor,
+                tinyfetch,
+                policy_check=policy_check,
+                min_chars=runtime.config.research.extraction_fallback_min_chars,
+            )
+        else:
+            extractor = primary_extractor
         closables.append(extractor)
         llm = None
         if request.llm_provider:

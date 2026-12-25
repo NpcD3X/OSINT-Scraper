@@ -132,3 +132,27 @@ class IdentityLinkStatus(StrEnum):
     PROPOSED = "proposed"
     CONFIRMED = "confirmed"
     REJECTED = "rejected"
+
+
+class RemediationStatus(StrEnum):
+    IDENTIFIED = "identified"
+    DRAFT_READY = "draft_ready"
+    SUBMITTED = "submitted"
+    ACKNOWLEDGED = "acknowledged"
+    RECHECK_DUE = "recheck_due"
+    VERIFIED_REMOVED = "verified_removed"
+    STILL_PUBLIC = "still_public"
+    CANNOT_VERIFY = "cannot_verify"
+
+
+REMEDIATION_MANUAL_STATUSES = frozenset(
+    {
+        RemediationStatus.IDENTIFIED.value,
+        RemediationStatus.DRAFT_READY.value,
+        RemediationStatus.SUBMITTED.value,
+        RemediationStatus.ACKNOWLEDGED.value,
+        RemediationStatus.RECHECK_DUE.value,
+        RemediationStatus.STILL_PUBLIC.value,
+        RemediationStatus.CANNOT_VERIFY.value,
+    }
+)

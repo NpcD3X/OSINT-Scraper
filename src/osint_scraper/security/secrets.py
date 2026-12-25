@@ -29,8 +29,24 @@ T = TypeVar("T")
 _ENV_VARS: dict[str, tuple[str, ...]] = {
     "tavily": ("OSINT_SCRAPER_TAVILY_API_KEY", "TAVILY_API_KEY"),
     "tinyfish": ("OSINT_SCRAPER_TINYFISH_API_KEY", "TINYFISH_API_KEY"),
+    "tinysearch": (
+        "OSINT_SCRAPER_TINYFISH_API_KEY",
+        "TINYFISH_API_KEY",
+        "OSINT_SCRAPER_TINYSEARCH_API_KEY",
+    ),
+    "tinyfetch": (
+        "OSINT_SCRAPER_TINYFISH_API_KEY",
+        "TINYFISH_API_KEY",
+        "OSINT_SCRAPER_TINYFETCH_API_KEY",
+    ),
     "openrouter": ("OSINT_SCRAPER_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
 }
+# TinySearch and TinyFetch are two TinyFish products sharing one API key.
+_KEYRING_ALIASES: dict[str, str] = {"tinysearch": "tinyfish", "tinyfetch": "tinyfish"}
+
+
+def _keyring_account(provider: str) -> str:
+    return _KEYRING_ALIASES.get(provider, provider)
 
 
 def env_var_names(provider: str) -> tuple[str, ...]:
@@ -95,7 +111,10 @@ class SecretStore:
         if not self._use_keyring or not self._keyring_usable:
             return None
         completed, value = self._call_keyring(
-            keyring.get_password, self._service_name, provider, timeout=self._read_timeout
+            keyring.get_password,
+            self._service_name,
+            _keyring_account(provider),
+            timeout=self._read_timeout,
         )
         if not completed:
             self._keyring_usable = False
@@ -130,7 +149,7 @@ class SecretStore:
         completed, _ = self._call_keyring(
             keyring.set_password,
             self._service_name,
-            provider,
+            _keyring_account(provider),
             cleaned,
             timeout=self._write_timeout,
         )
@@ -149,7 +168,7 @@ class SecretStore:
 
         def _delete() -> bool:
             try:
-                keyring.delete_password(self._service_name, provider)
+                keyring.delete_password(self._service_name, _keyring_account(provider))
                 return True
             except PasswordDeleteError:
                 return False

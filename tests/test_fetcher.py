@@ -46,6 +46,31 @@ async def test_fetch_page_success_and_robots_cache(public_resolver) -> None:
     ]
 
 
+async def test_check_policy_respects_robots_and_ssrf_without_fetching_page(
+    public_resolver, private_resolver
+) -> None:
+    routes = {
+        "https://example.com/robots.txt": (200, "text/plain", "User-agent: *\nDisallow: /private\n"),
+        "https://example.com/private": (200, "text/html", HTML),
+    }
+    transport, calls = make_transport(routes)
+    async with SafeFetcher(_settings(), resolver=public_resolver, transport=transport) as fetcher:
+        with pytest.raises(FetchBlocked) as excinfo:
+            await fetcher.check_policy("https://example.com/private")
+        assert excinfo.value.kind == "robots"
+        await fetcher.check_policy("https://example.com/public")
+    assert calls == ["https://example.com/robots.txt"]  # cached robots; page never fetched
+
+    private_transport, private_calls = make_transport({})
+    async with SafeFetcher(
+        _settings(), resolver=private_resolver, transport=private_transport
+    ) as fetcher:
+        with pytest.raises(FetchBlocked) as excinfo:
+            await fetcher.check_policy("https://internal.example/secret")
+        assert excinfo.value.kind == "policy"
+    assert private_calls == []
+
+
 async def test_robots_disallow_blocks_without_fetching_page(public_resolver) -> None:
     routes = {
         "https://example.com/robots.txt": (200, "text/plain", "User-agent: *\nDisallow: /private\n"),

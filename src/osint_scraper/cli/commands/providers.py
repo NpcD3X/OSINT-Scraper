@@ -159,6 +159,16 @@ def test_provider(name: str = typer.Argument(..., help="Provider name to test.")
     console = Console()
     if name == "tavily":
         console.print("[dim]Testing Tavily runs one minimal basic search and may use one API credit.[/dim]")
+    elif name == "tinysearch":
+        console.print(
+            "[dim]Testing TinySearch runs one minimal search request and may count toward "
+            "your TinyFish plan allowance.[/dim]"
+        )
+    elif name == "tinyfetch":
+        console.print(
+            "[dim]Testing TinyFetch fetches one small page and may count toward your "
+            "TinyFish plan allowance.[/dim]"
+        )
     health = asyncio.run(_health(provider))
     if health.ok:
         console.print(f"[green]{name}: OK[/green] — {health.message}")

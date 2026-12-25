@@ -240,3 +240,42 @@ class IdentityLinkRow(Base):
         DateTime(timezone=True), default=utcnow, nullable=False
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RemediationRow(Base):
+    """A privacy-exposure remediation tracker item derived from a sensitive finding."""
+
+    __tablename__ = "remediation_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id", "finding_id", name="uq_remediation_session_finding"
+        ),
+        Index("ix_remediation_session_status", "session_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    finding_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("findings.id", ondelete="CASCADE"), nullable=False
+    )
+    source_id: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("sources.id", ondelete="CASCADE"), nullable=True
+    )
+    exposure_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), default="identified", nullable=False
+    )
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    request_draft: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

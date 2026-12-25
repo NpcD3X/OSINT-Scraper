@@ -82,6 +82,7 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             "single_source_claims",
             "corroborated_claims",
             "conflicting_claims",
+            "remediation_items_created",
             "hit_limit",
         ):
             if key in summary and summary[key] is not None:
@@ -215,3 +216,25 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         )
     else:
         console.print("No identity links were proposed (name-only matches are not linked).")
+
+    if report.remediation_items:
+        rtable = Table(title="Remediation (privacy exposures)")
+        rtable.add_column("Item ID")
+        rtable.add_column("Status")
+        rtable.add_column("Exposure")
+        rtable.add_column("Source URL")
+        rtable.add_column("Notes")
+        for item in report.remediation_items:
+            rem_source = sources_by_id.get(item.source_id or "")
+            rtable.add_row(
+                escape(item.id),
+                escape(item.status),
+                escape(item.exposure_type),
+                escape(rem_source.url if rem_source is not None else "-"),
+                escape(item.notes or "-"),
+            )
+        console.print(rtable)
+        console.print(
+            "[dim]Draft/guidance: osint-scraper remediation show <item-id>; update status: "
+            "remediation status <item-id> <status>; verify: remediation recheck <item-id>.[/dim]"
+        )
