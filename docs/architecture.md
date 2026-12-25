@@ -7,7 +7,7 @@ This document describes the design of OSINT-Scraper and the state of each part i
 - **Open source, local-first, Linux-first terminal tool.** Single-user CLI, single process, SQLite and a content-addressed evidence store. No server, queue daemon, telemetry or cloud dependency.
 - **Evidence-first.** Every stored source has a URL, canonical URL, fetch timestamp, content hash and extracted text. The v0.1 pipeline does not fabricate findings; later phases must tie claims to verified spans.
 - **Provider independence.** Search, extraction and LLM are three separate Protocols. Swapping Tavily for another search API touches one adapter.
-- **Deterministic core.** Query planning, budgets, fetching, extraction and reporting work without an LLM. LLM claim extraction is optional per run; without it no claims are produced and no provider is contacted.
+- **Deterministic core.** Query planning, budgets, fetching, extraction, reporting and conservative rule-based claims work without an LLM. LLM claim extraction is optional per run; without it no LLM provider is contacted and deterministic claim patterns are used instead.
 - **Strict policy by default.** Public pages only; `robots.txt` honoured; no access-control, login, CAPTCHA or paywall bypass; no breached data; no automated contact. The policy gate has no bypass flag.
 - **Explicit, session-specific consent** for sensitive discovery, recorded with purpose, relationship, jurisdiction and policy profile.
 - **AGPL-3.0.** Deliberately chosen over the MIT licence suggested in the original brief so downstream redistributions and network services cannot close the source. See [ADR 0001](adr/0001-agpl-3.0.md).
@@ -23,8 +23,9 @@ This document describes the design of OSINT-Scraper and the state of each part i
 ┌──────────────────────────────────▼──────────────────────────────────────┐
 │                            Core domain layer                            │
 │ domain/ · engine/{queries,budget,runner}.py · content/{canonical,       │
-│ extract,fetcher,detectors/pii}.py · privacy/policy.py · reporting/      │
-│ builder.py · (planned: identity/, verification/, remediation/)          │
+│ extract,fetcher,detectors/pii}.py · extraction/{claims,deterministic}.py │
+│ identity/resolution.py · verification/assessment.py · privacy/policy.py │
+│ reporting/builder.py · (planned: remediation/)                          │
 └───────────────┬──────────────────────────────────────┬──────────────────┘
                 │ Protocols / DTOs                     │ repository calls
 ┌───────────────▼──────────────────┐    ┌──────────────▼──────────────────┐
@@ -75,7 +76,12 @@ src/osint_scraper/
 │   ├── extract.py           trafilatura + selectolax(lexbor) extraction
 │   └── detectors/pii.py     email + international phone detection, redaction
 ├── extraction/
-│   └── claims.py            LLM claim prompt/schema, strict parser, exact-quote verifier
+│   ├── claims.py            LLM claim prompt/schema, strict parser, exact-quote verifier
+│   └── deterministic.py     conservative rule-based claims for no-LLM runs
+├── identity/
+│   └── resolution.py        signal scoring, link proposals, confirmed-only clusters
+├── verification/
+│   └── assessment.py        source reliability heuristics, corroboration, contradictions
 ├── costs.py                 user-priced call cost estimation (search/LLM), pricing checks
 ├── providers/
 │   ├── base.py              Protocols and DTOs
@@ -98,7 +104,7 @@ src/osint_scraper/
     └── jsonfmt.py           report-v1 JSON
 ```
 
-Planned modules (`identity/`, `verification/`, `remediation/`, browser/TinyFish extraction, deterministic claim patterns) are described in the [roadmap](roadmap.md) and are not present yet.
+Planned modules (`remediation/`, browser/TinyFish extraction) are described in the [roadmap](roadmap.md) and are not present yet.
 
 ## 4. Data flow (implemented slice)
 
@@ -137,20 +143,30 @@ sensitive detection on extracted text (emails, international phones)
 BlobStore.put_text(stored_text) → SHA-256 digest; SourceRow text_hash
 (raw HTML blob only if include_raw_snapshots AND full scope)
  ▼
-optional LLM claim extraction (only if a run selected --llm-provider / guided choice)
- ├─ cost cap reached → skip LLM for this page, count llm_skipped_budget
- ├─ external provider + full scope + no external-AI consent
- │    → skip this page for LLM, count llm_pages_skipped_egress
- ├─ retry transient/rate-limited errors via same backoff + breaker policy
- ├─ LLMClaimExtractor: strict JSON schema; page text marked untrusted data
- ├─ parse claims → require exact quote in shown text → compute spans → dedupe
- ├─ store verified claims as FindingRow (extraction_method="llm", quote + spans)
- ├─ rejected claims counted; provider errors recorded, never abort the run
- └─ ProviderCallRow kind="llm" with latency + total tokens when reported
+claim extraction per page:
+ ├─ LLM selected: optional LLM claim extraction
+ │   ├─ cost cap reached → skip LLM, count llm_skipped_budget
+ │   ├─ external provider + full scope + no external-AI consent → skip (llm_pages_skipped_egress)
+ │   ├─ retry transient/rate-limited errors via same backoff + breaker policy
+ │   ├─ LLMClaimExtractor: strict JSON schema; page text marked untrusted data
+ │   ├─ parse claims → require exact quote in shown text → compute spans → dedupe
+ │   ├─ store verified claims as FindingRow (extraction_method="llm", quote + spans)
+ │   └─ rejected claims counted; provider errors recorded, never abort the run
+ └─ no LLM selected: DeterministicClaimExtractor
+     ├─ conservative sentence patterns; full sentence quote + exact spans
+     ├─ redaction-marker sentences skipped; over-cap/duplicate rejected
+     └─ store FindingRow (extraction_method="deterministic")
+ ▼
+after all pages:
+ ├─ identity: propose weighted links between extracted sources → stored as "proposed"
+ │   (name-only/below-threshold pairs produce no link; never auto-confirmed)
+ ├─ verification: group claims by normalised subject+predicate →
+ │   corroborated (same object, ≥2 independent domains) / conflicting (different objects) /
+ │   single_source; update finding verification_status; contradictions computed at report time
+ ├─ source reliability heuristics computed at report time
  ▼
 finish: status completed | partial (query/page/time/cost limit or query errors) | failed; audit event;
-summary (incl. claims_extracted, claims_rejected, llm_calls, llm_errors, cost_usd,
-cost_unknown_calls, cost_limit_reached, cost_warnings) + budget snapshot
+summary (claims, llm, verification counts, identity_links_proposed, cost metrics) + budget snapshot
  ▼
 reports: build_report → terminal (local full view when full scope) /
 Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
@@ -165,7 +181,8 @@ Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
 - **Concurrency:** for each query, its unique hits are scheduled as asyncio tasks bounded by `research.concurrency` (default 4) while fetch + extraction + claim extraction run. Budgets (page count, cost cap checks) are consumed in the main query loop before scheduling; same-host politeness is enforced inside `SafeFetcher` with per-origin locks and delay, so different hosts can fetch in parallel. Results are awaited per query via `asyncio.gather`; an unexpected task exception fails the session.
 - **Cost ledger and caps:** before a run, the effective cap is `min(budget.per_run_usd, budget.monthly_usd - spent_this_month_UTC)` (or the single configured cap). Per-call cost is estimated from user-configured `[providers.<name>.pricing]` and stored on each successful `provider_calls` row (`cost_usd` with latency/units/token counts); monthly spend sums current-month `provider_calls.cost_usd`. Once recorded spend reaches the cap, the query loop stops and LLM extraction is skipped for remaining pages (`llm_skipped_budget`); because page tasks can overlap, in-flight calls may overshoot slightly. Calls with missing pricing record `cost_usd=null`, increment `cost_unknown_calls`; if a cap is set, the summary carries `cost_warnings`. No vendor prices are hardcoded.
 - **LLM claim extraction** (`extraction/claims.py`): optional per run (`--llm-provider` or guided selection). Per page, up to `llm.max_input_chars` characters of stored text are sent with a strict JSON schema; the page is labelled untrusted data and the model has no tools. Every returned quote must be an exact substring of the shown text; accepted claims store the quote, span, category, subject/predicate/object, clamped confidence (0–1), `extraction_method="llm"` and `verification_status="directly_supported"`. Rejected claims and LLM failures are counted. See [ADR 0004](adr/0004-llm-claim-verification.md).
-- **Not yet implemented:** rule-based deterministic claim patterns, lead expansion, LLM query suggestions/identity assistance, additional live search adapters (for meaningful fallback chains), TinyFish/Playwright extraction, near-duplicate detection, archive/ZIP export, raw-snapshot retention cleanup.
+- **Deterministic claims** (`extraction/deterministic.py`): in no-LLM mode, conservative sentence patterns extract explicit claims (`works at`, `joined`, roles such as `is the CEO of`, `graduated from`, `published`; `founded in`, `headquartered in`, provides/offers/..., `acquired`, `announced`/`launched`/`released`). The whole sentence is the quote with exact stored-text spans; sentences containing `[REDACTED:` are skipped; claims are capped by `llm.max_claims_per_page`; confidence is a fixed 0.7 (pattern-based, not statistical). Patterns trade recall for precision; selecting an LLM replaces deterministic extraction for the run.
+- **Not yet implemented:** lead expansion, LLM query suggestions/identity assistance, additional live search adapters (for meaningful fallback chains), TinyFish/Playwright extraction, near-duplicate detection, archive/ZIP export, raw-snapshot retention cleanup.
 
 ## 6. Provider integration strategy
 
@@ -189,15 +206,23 @@ Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
 - **Credentials:** never collected as findings. Detection of credential-like content and dropping it with a content-free note is planned.
 - **Limitations:** the extracted-text blob for a full-scope session contains the unredacted text (by design); outside full scope, redaction before external LLM use depends on the v0.1 detectors, while full scope avoids that dependence by requiring explicit consent for any external LLM egress; the SQLite database/blobs are not encrypted at rest. See [threat-model.md](threat-model.md).
 
-## 8. Identity and verification (planned, Phase 4)
+## 8. Identity and verification (heuristic v1 implemented)
 
-The design is fixed even though the code is not written yet:
+See also [ADR 0006](adr/0006-identity-review-and-verification.md).
 
-- Keep **finding confidence** and **identity-link confidence** separate.
-- Signals: hard anchors (handle, email, domain, company registration number), normalised names, affiliation, location, time overlap, cross-links, content similarity. Each signal must cite stored evidence.
-- Levels: `confirmed` (only after user confirmation in a review queue), `strong_possible`, `weak_possible`, `insufficient_evidence`, `unrelated`. Name-only matches can never be strong.
-- **Never auto-merge.** LLM may normalise attributes or suggest candidates, but deterministic scoring + explicit user confirmation control merges.
-- Verification statuses: `directly_supported`, `corroborated`, `single_source`, `possible_match`, `unverified`, `conflicting`; contradictions are surfaced, not averaged.
+**Identity links** (`identity/resolution.py`, schema `identity_links`):
+
+- After extraction, every pair of extracted sources is scored with transparent weighted signals: `same_domain` (0.25), `same_author` (0.15), `author_matches_target` (0.60), `title_mention` (0.10), `context_match` (0.20), `target_domain_anchor` (0.80, domain/email targets) and `handle_in_urls` (0.60, username targets). Weights and thresholds live in `[identity]`; score is capped at 1.0.
+- Below `weak_threshold` (0.35) no link is stored. Above it, links are stored as `status="proposed"` with `level` (`weak_possible`/`strong_possible`), `score`, signals JSON and timestamps. Name-only mentions score 0.10, so they never produce a link.
+- **Never auto-merge:** clusters are derived at report/CLI time only from links with `status="confirmed"`. A human confirms/rejects through `identity confirm|reject <link-id>`, which records `reason`, `reviewed_at` and an audit event (`identity_link_confirmed`/`identity_link_rejected`). Rejecting a previously confirmed link splits the cluster on recomputation. `identity list` shows proposed links; `identity clusters` shows confirmed clusters plus unmerged extracted sources.
+- Limits of v1: signals use metadata only (title, author, domain, URL path, context terms); email/phone anchors, name variants/initials, affiliation/location/time-overlap features, company registration numbers and LLM-assisted candidate suggestions are not part of the scoring yet.
+
+**Verification** (`verification/assessment.py`):
+
+- Claim findings (LLM or deterministic) are grouped by normalised subject+predicate. Different objects -> `conflicting` for all claims in the group and a contradiction entry; same object on >=2 independent registrable domains -> `corroborated`; otherwise `single_source`. Duplicates on the same domain do not count as independent corroboration. Sensitive detector findings remain `directly_supported`.
+- Contradictions are computed from findings+sources for reports (`verification.contradictions` in JSON, Contradictions table in terminal/Markdown); there is no separate contradictions table.
+- Source reliability tiers are heuristics: `primary` (target's own domain for domain/email targets), `official` (government/registry-style domains such as `.gov`, `gov.uk`, `europa.eu`, `gc.ca`, `.mil`), `social_or_directory` (curated platform list), else `unclassified` (explicitly not rated). Tier + rationale are shown per source in reports. This is not an authority score or fact-checking.
+- Future verification work: richer reliability sources/catalogues, corroboration weighted by reliability, more identity features and candidate review UI beyond the CLI.
 
 ## 9. Storage design
 
@@ -208,9 +233,10 @@ The design is fixed even though the code is not written yet:
   - `consent_records` — per-session consent as described above.
   - `queries` — planned query text, family, status, result count, error, timestamps.
   - `sources` — URL, canonical URL, domain, title/metadata, status, HTTP status, error, extraction provider, content type, text/raw blob hashes, byte size, redaction count, fetched timestamp; unique per `(session_id, canonical_url)`.
-  - `findings` — category, sensitivity, text, `evidence_quote`, span offsets, confidence, verification status, `extraction_method` (`sensitive_detector`/`llm`), `claim_subject`, `claim_predicate`, `claim_object` (added by migration 002; schema version 2).
+  - `findings` — category, sensitivity, text, `evidence_quote`, span offsets, confidence, verification status (`directly_supported`/`single_source`/`corroborated`/`conflicting` for claims), `extraction_method` (`sensitive_detector`/`llm`/`deterministic`), `claim_subject`, `claim_predicate`, `claim_object` (added by migration 002).
+  - `identity_links` — session, left/right source IDs, score, level, signals JSON, status (`proposed`/`confirmed`/`rejected`), reason, created/reviewed timestamps; unique per session+source pair; cascade-deleted with session/source (migration 003; schema version 3).
   - `leads`, `provider_calls`, `audit_events` — `provider_calls` record each failed/retried attempt and each successful search/LLM call with latency, status, units/token counts, estimated `cost_usd` (when priced) and error; monthly budget sums current-month `cost_usd`. Leads/audit schema present for planned lead expansion and append-only audit.
-- **Migrations:** schema version 2. Migration 001 creates the initial schema; migration 002 adds claim/evidence columns to `findings` idempotently (it inspects existing columns, so fresh databases and v1 databases both upgrade).
+- **Migrations:** schema version 3. Migration 001 creates the initial schema; migration 002 adds claim/evidence columns to `findings` idempotently (inspects existing columns); migration 003 creates `identity_links` idempotently (no-op if the table already exists from migration 001 on fresh databases).
 - **Blobs:** SHA-256 of UTF-8 text as the digest, gzip-compressed, written atomically with `0600` in `0700` shard directories; reads verify the digest. Raw HTML snapshots are optional and only under full scope.
 - **Deletion:** deleting a session cascades its rows (foreign keys) and removes blobs that are no longer referenced by any source. SQLite WAL checkpoint/VACUUM and exports cleanup are manual/planned; retention TTL cleanup is not implemented.
 - **Permissions:** config, DB, logs, blobs and exports are `0600`; app dirs `0700`.
@@ -222,6 +248,7 @@ The design is fixed even though the code is not written yet:
 - **Terminal:** Rich tables for session metadata, summary metrics (including LLM/claim/cost counters), cost warnings, queries, sources with status/domain/title/URL and redaction counts, and a Findings table with category, sensitivity, claim/text, evidence quote, method and verification (sensitive values shown in full only in permitted local view).
 - **Markdown:** session table, summary, queries, sources, Findings table (with a redaction notice where applicable), notes, limitations and any cost warnings; table cells escape `|` and collapse newlines. Notes state that verified quotes prove existence, not truth.
 - **JSON:** `schema_version: "report-v1"`, tool version, generated timestamp, `include_sensitive`, session (including summary and budget snapshot), consent, queries, sources with hashes/statuses, findings with redaction flags, `evidence_quote`, `extraction_method`, claim fields, confidence and verification. Stable IDs allow downstream tooling.
+- Reports also include source reliability tiers/rationales, a **Contradictions** section, and an **Identity** section with confirmed clusters and proposed links (ID/status/level/score/signals). JSON has `sources[].reliability`, `identity` (links + clusters) and `verification.contradictions`. Summary metrics include `single_source_claims`, `corroborated_claims`, `conflicting_claims`, `identity_links_proposed`.
 - Reports state that coverage is limited to examined sources, list blocked/failed sources, and do not claim completeness. Evidence-archive ZIP manifests, remediation sections and coverage-gap statistics are planned.
 
 ## 11. Remediation (planned, Phase 5)

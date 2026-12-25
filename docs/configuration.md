@@ -45,9 +45,21 @@ per_call_usd = 0.0
 # per_run_usd = 2.0
 
 [llm]
-# Only used when a run selects an LLM provider for claim extraction.
+# Claim extraction limits (LLM-assisted or deterministic no-LLM mode).
 max_input_chars = 12000
 max_claims_per_page = 25
+
+[identity]
+# Deterministic identity-link proposal thresholds and signal weights.
+strong_threshold = 0.65
+weak_threshold = 0.35
+weight_same_domain = 0.25
+weight_same_author = 0.15
+weight_author_is_target = 0.6
+weight_target_domain_anchor = 0.8
+weight_handle_in_urls = 0.6
+weight_context_match = 0.2
+weight_title_mention = 0.1
 
 [research]
 concurrency = 4
@@ -117,7 +129,25 @@ snapshot_ttl_days = 30
 | `llm.max_input_chars` | `12000` | Maximum characters of stored page text shown to the LLM per page. Text beyond this limit is not extracted as claims. Must be between 500 and 500,000. |
 | `llm.max_claims_per_page` | `25` | Maximum verified claims kept per page; extra verified claims are rejected and counted. Must be between 1 and 200. |
 
-LLM providers additionally require `providers.<name>.model` (set with `providers set-model`). LLM calls are opt-in per run; configuring a model does not send anything to a provider until you pass `--llm-provider` or select one in the guided flow. Token usage is recorded on `provider_calls` rows when the provider reports it.
+LLM providers additionally require `providers.<name>.model` (set with `providers set-model`). LLM calls are opt-in per run; configuring a model does not send anything to a provider until you pass `--llm-provider` or select one in the guided flow. Token usage is recorded on `provider_calls` rows when the provider reports it. `llm.max_claims_per_page` also caps deterministic rule-based claims in no-LLM mode.
+
+## Identity settings
+
+`[identity]` controls the deterministic identity-link proposals computed after extraction. Links are stored as `proposed`; thresholds only decide which pairs are worth showing in the review queue, never an automatic merge. Require `weak_threshold <= strong_threshold`.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `strong_threshold` | `0.65` | Score at/above which a proposal is `strong_possible`. |
+| `weak_threshold` | `0.35` | Score at/above which a proposal is `weak_possible`; below this no link is stored. |
+| `weight_same_domain` | `0.25` | Same registrable publisher domain (weak contextual hint). |
+| `weight_same_author` | `0.15` | Matching non-target byline across both sources. |
+| `weight_author_is_target` | `0.60` | Matching byline that equals/contains the target name. |
+| `weight_target_domain_anchor` | `0.80` | Both sources on the target's domain (domain/email targets). |
+| `weight_handle_in_urls` | `0.60` | Target username appears in both URL paths (username targets). |
+| `weight_context_match` | `0.20` | Target `--context` terms appear on both pages. |
+| `weight_title_mention` | `0.10` | Target name appears in both titles (deliberately tiny; name-only matches stay below threshold). |
+
+Signal weights are summed and capped at 1.0; the score, level and signal details are stored with each link. Confirming/rejecting via `identity confirm|reject` is the only way links change state.
 
 ## Research settings, concurrency, retries and fallback
 

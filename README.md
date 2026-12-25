@@ -34,9 +34,9 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Session deletion including unreferenced evidence blobs | Implemented |
 | Output validation: ruff, mypy, pytest suite, CI | Implemented |
 | Cost ledger + soft budget caps (`per_run_usd`/`monthly_usd`, user-configured pricing, warnings) | Implemented (soft caps; no hardcoded vendor prices) |
-| Source reliability scoring, corroboration, contradictions | Planned (Phase 4) |
-| Identity resolution and review queue | Planned (Phase 4) |
-| Rule-based deterministic claim patterns | Planned (Phase 4) |
+| Rule-based deterministic claim extraction (when no LLM provider is selected) | Implemented (conservative sentence patterns) |
+| Deterministic identity-link proposals + CLI review queue (confirm/reject, audit trail, never auto-merged) | Implemented |
+| Source reliability tiers, cross-source claim corroboration, contradiction detection | Implemented (heuristic v1) |
 | TinyFish extraction adapter | Planned (pending verification of current API) |
 | Evidence archive ZIP, screenshot capture, raw-snapshot TTL cleanup | Planned |
 | Remediation register, request templates, status tracker | Planned (Phase 5) |
@@ -317,11 +317,21 @@ osint-scraper sessions report <session-id> --format markdown --include-sensitive
 osint-scraper sessions delete <session-id> --yes
 ```
 
-- The **Findings** section includes detector findings and verified LLM claims, each with category, sensitivity, claim text, evidence quote, extraction method, verification status and source ID.
+- The **Findings** section includes detector findings, verified LLM claims and rule-based deterministic claims, each with category, sensitivity, claim text, evidence quote, extraction method, verification status and source ID.
+- **Verification v1:** claim findings are marked `corroborated` when the same subject/predicate/object appears on at least two independent registrable domains, `conflicting` when the same subject/predicate has different objects (listed in the **Contradictions** section), and `single_source` otherwise. Sensitive detector findings stay `directly_supported`. Source reliability tiers (`primary`, `official`, `social_or_directory`, `unclassified`) and rationales are shown per source; unclassified is explicit and no authority score is invented. These are transparent heuristics, not fact-checking.
+- **Identity section:** proposed links between sources (with score, level, signals) are shown alongside confirmed clusters. Links are **never auto-merged**; only links you confirm form clusters. Review from the CLI:
+
+```bash
+osint-scraper identity list <session-id>                     # proposed links (use --all for history)
+osint-scraper identity clusters <session-id>                 # confirmed clusters + unmerged sources
+osint-scraper identity confirm <link-id> --reason "same byline and name"
+osint-scraper identity reject <link-id> --reason "different person"
+```
+
 - Markdown and JSON exports are **redacted by default**. `--include-sensitive` only takes effect for full-scope sessions.
 - Export files are written with `0600` permissions.
-- `sessions delete` removes the session's database rows and any evidence blobs no longer referenced anywhere.
-- JSON reports use the versioned `report-v1` schema; claim fields are part of the schema (`evidence_quote`, `extraction_method`, `claim_subject`, `claim_predicate`, `claim_object`).
+- `sessions delete` removes the session's database rows, identity links and any evidence blobs no longer referenced anywhere.
+- JSON reports use the versioned `report-v1` schema; claim fields, `identity` (links/clusters) and `verification` (contradictions) are part of the schema.
 
 Other commands:
 
@@ -340,14 +350,19 @@ CLI → session + consent record → query planner (deterministic)
     → policy-bound fetch (robots.txt, SSRF guard, limits)
     → readable-text extraction → sensitive detection → consent gate/redaction
     → SHA-256 content-addressed blob store + SQLite records
-    → optional LLM claim extraction (same retry/breaker) → exact-quote verification → findings
+    → claims: LLM extraction (same retry/breaker) OR deterministic sentence patterns in no-LLM mode
+    → exact-quote verification → findings
+    → identity link proposals (never auto-confirmed) + human review queue
+    → cross-source verification: single_source / corroborated / conflicting + contradictions
     → soft cost-cap checks + local call ledger throughout
     → terminal / Markdown / JSON report
 ```
 
 - **QUICK / STANDARD / DEEP** presets control query, page and time limits. Defaults are 10 queries / 25 pages / 5 minutes, 40 / 100 / 15 minutes, and 120 / 300 / 30 minutes. Users can change them in `config.toml`.
+- **Claim modes:** selecting `--llm-provider` uses LLM claim extraction (with exact-quote verification). In deterministic no-LLM mode, conservative rule-based patterns extract explicit claims such as `works at`, `joined`, `founded in`, `headquartered in`, `acquired`, role-of statements and `published`. The full sentence is stored as the quote with exact offsets; sentences containing redaction markers are rejected.
+- **Identity links:** after extraction, source pairs are scored with transparent signals (`author_matches_target`, `same_author`, `same_domain`, `context_match`, `title_mention`, `target_domain_anchor`, `handle_in_urls`). Pairs reaching at least the weak threshold are stored as `proposed` links; name-only mentions are never enough. Only `identity confirm` forms clusters; `identity reject` or re-review recalculates them, and decisions are audited.
 - When a limit (including a cost cap) is reached the run ends gracefully as `partial` and the report says so.
-- Lead expansion from discovered identifiers, identity matching, corroboration, contradictions, TinyFish/Playwright extraction and remediation are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md).
+- Lead expansion from discovered identifiers, TinyFish/Playwright extraction, archive export and remediation are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md).
 
 ## Data and privacy
 

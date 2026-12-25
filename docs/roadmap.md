@@ -51,15 +51,15 @@ Implemented:
 - Exact-quote verification against the shown stored text with computed character spans, dedupe and rejection accounting; verified claims stored as findings with `evidence_quote`, `extraction_method="llm"`, claim subject/predicate/object and clamped confidence; `report-v1` exposes the new fields.
 - External-LLM egress gating: outside full scope only redacted stored text can be sent; in full scope external providers receive no page text unless `--external-ai-sensitive-consent` (or the guided answer) grants explicit session consent; local Ollama is not externally gated. `consent_records.external_llm_sensitive` records the resolved decision.
 - LLM provider/payload errors are non-fatal, counted in `llm_errors`, and logged to `provider_calls` with latency and token units. See [ADR 0004](adr/0004-llm-claim-verification.md).
+- **Deterministic claims for no-LLM runs** (`extraction/deterministic.py`): conservative sentence patterns (`works at`, `joined`, roles, `graduated from`, `published`, `founded in`, `headquartered in`, provides/offers/..., `acquired`, `announced`/`launched`/`released`) with whole-sentence exact quotes/spans, redaction-marker sentences skipped, capped by `llm.max_claims_per_page`, `extraction_method="deterministic"`. Selecting an LLM replaces deterministic extraction for that run.
+- **Identity link proposals + CLI review queue** (`identity/resolution.py`, `identity_links` table, schema version 3): weighted signals (`same_domain`, `same_author`, `author_matches_target`, `target_domain_anchor`, `handle_in_urls`, `context_match`, `title_mention`), below-threshold/name-only pairs produce no link, proposals stored as `proposed` only. `identity list|clusters|confirm|reject` with reasons, `reviewed_at`, audit events, confirmed-only clusters; rejecting splits clusters on recomputation. Never auto-merged.
+- **Verification v1** (`verification/assessment.py`): claim findings grouped by normalised subject+predicate -> `conflicting` (different objects; contradictions listed), `corroborated` (same object on >=2 independent registrable domains), otherwise `single_source`; sensitive detector findings stay `directly_supported`. Source reliability heuristic tiers (`primary`, `official`, `social_or_directory`, `unclassified`) with rationale. Reports/JSON expose Contradictions, reliability, identity links/clusters and new summary counters.
 
 Next:
-- Rule-based deterministic claim patterns for no-LLM runs (LLM claims are currently the only claim source).
-- Content classification refinements and source reliability tiers/rationale (finding categories exist; reliability scoring is planned).
 - Sensitive-data expansion: broader PII detectors (address, DOB, identifiers), credential-like detection dropped with a content-free note, photo URL handling; respect consent/purpose matrix.
-- Sensitive-data expansion: broader PII detectors (address, DOB, identifiers), credential-like detection dropped with a content-free note, photo URL handling; respect consent/purpose matrix.
-- Identity resolution: features and transparent scoring, candidate clusters, review queue CLI (merge/split/reject with reasons), never auto-merge; company anchors via registration/domain.
-- Verification: corroboration across independent publishers, contradictions, statuses (`directly_supported`, `corroborated`, `single_source`, `possible_match`, `unverified`, `conflicting`) and findings confidence.
-- Identity/verification fixture benchmarks and false-positive tests.
+- Identity features expansion: email/phone/registration anchors, name variants/initials, affiliation/location/time-overlap signals, LLM-assisted candidate suggestions; richer review UI than the CLI.
+- Verification refinements: reliability-weighted corroboration, configurable reliability source lists, claim confidence calibration, contradiction resolution workflow, benchmark fixtures and false-positive tests.
+- Content classification refinements within the finding taxonomy.
 
 ## Phase 5 — Reporting and remediation (reporting v1 done)
 
@@ -67,11 +67,11 @@ Implemented:
 - Terminal, Markdown and `report-v1` JSON reports; redaction by default; full local terminal view for full scope; `0600` exports; session deletion with blob cleanup.
 
 Next:
-- Richer report sections (methodology, coverage gaps, contradictions, unverified claims, privacy exposures).
+- Richer report sections (methodology, coverage gaps, unverified claims, privacy exposures); Contradictions, Identity and reliability views shipped in Phase 4/5 work.
 - Evidence archive (ZIP with manifest) and optional screenshot capture.
 - Remediation module: exposure register; status lifecycle `identified → draft_ready → submitted → acknowledged → recheck_due → verified_removed | still_public | cannot_verify`; request templates for the GDPR and other privacy laws; extensible playbook catalog; draft-only requests (no automated sending); `recheck` command that refetches under the same policy and compares hashes. Never mark removed on submission alone.
 
 ## Phase 6 — Testing and hardening (ongoing)
 
-- Already: 219 tests covering policy matrix, config, secrets/redaction, storage/migrations/monthly spend, netguard, fetcher (robots, redirects, SSRF, limits), provider adapters (incl. Retry-After), PII redaction, claim parsing/verification, LLM egress gating, retry/backoff/circuit breaker, search fallback, bounded concurrency, cost ledger/caps/warnings, runner end-to-end, CLI end-to-end including LLM claims, search fallback and guided flows.
+- Already: 244 tests covering policy matrix, config, secrets/redaction, storage/migrations/monthly spend/identity_links, netguard, fetcher (robots, redirects, SSRF, limits), provider adapters (incl. Retry-After), PII redaction, claim parsing/verification, deterministic claim patterns, LLM egress gating, retry/backoff/circuit breaker, search fallback, bounded concurrency, cost ledger/caps/warnings, identity signals/clusters/review CLI, source reliability/corroboration/contradictions, runner end-to-end, CLI end-to-end including LLM claims, deterministic claims, identity review, search fallback and guided flows.
 - Next: property-based tests (Hypothesis) for canonicalisation/redaction, prompt-injection fixture tests for LLM extraction, more CLI negative paths, optional live smoke tests behind an explicit marker (never in default CI), `pip-audit`, release checklist, docs for troubleshooting, optional SQLCipher at-rest encryption evaluation, DNS-pinning improvement for the SSRF guard.

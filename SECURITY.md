@@ -44,6 +44,7 @@ See [docs/threat-model.md](docs/threat-model.md) for the full list. Highlights:
 - Environment-first secret store with timeout-guarded keyring calls; keys never written to config, DB, logs or reports; log redaction filter.
 - `0700` directories and `0600` files for config, database, logs, blobs and exports; atomic writes.
 - Sensitive-data scope resolved from purpose + relationship + explicit session consent; redaction before persistence unless full scope; exports redacted by default and `--include-sensitive` only effective for full-scope sessions; raw HTML snapshots off by default and restricted to full scope.
+- Human-in-the-loop identity review: links are never auto-merged; clusters form only from user-confirmed links with reasons/audit events; name-only matches stay below threshold; verification statuses and contradiction heuristics are displayed with explicit limitations.
 - No shell execution of fetched content; no telemetry; tests use mock transports and never contact the network.
 
 ## Disclosure

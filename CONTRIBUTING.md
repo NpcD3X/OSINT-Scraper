@@ -35,7 +35,8 @@ Python 3.12+ is required. Tests must not make live network requests; use `httpx.
   uv run mypy src
   uv run pytest
   ```
-- 219 tests exist at the time of writing; keep them fast and deterministic. Provider tests use mock transports or `FakeLLMProvider`; retry tests inject a fake sleep/rng (no real waiting); no live API calls or real keys.
+- 244 tests exist at the time of writing; keep them fast and deterministic. Provider tests use mock transports or `FakeLLMProvider`; retry tests inject a fake sleep/rng (no real waiting); no live API calls or real keys.
+- Identity/verification changes must keep proposals separate from confirmed clusters (never auto-merge), keep name-only pairs below threshold, and update both report/JSON identity/verification sections and CLI review tests.
 - Cost/retry/fallback changes must be tested with scripted providers: retries only for `rate_limited`/`transient`, no retry for auth/quota/bad-response, failed attempts logged, breaker state transitions, fallbacks never bypassing the policy gate, and cost caps/warnings covered.
 
 ## Installation documentation

@@ -92,16 +92,55 @@ A run prints the terminal report and the session ID. If a configured query/page/
    - Token usage (`total_tokens`, when reported by the provider) and latency are recorded in `provider_calls` with `kind = "llm"`; estimated cost is recorded when pricing is configured.
 7. **Cost caps:** if `budget.per_run_usd`/`budget.monthly_usd` is set, the effective cap is `min(per_run_usd, monthly remaining)` computed from current UTC-month recorded spend. Once recorded known spend reaches the cap, no new search queries are scheduled and remaining pages skip LLM extraction (`llm_skipped_budget`); the run is `partial` if work remained. Caps are soft at the call boundary: concurrent in-flight calls can overshoot slightly. Calls with no configured pricing record `cost_usd = null`, count in `cost_unknown_calls`, and produce `cost_warnings` when a cap is configured. See [configuration.md](configuration.md#cost-ledger-and-budget-caps) for pricing TOML fields and examples.
 
-Without `--llm-provider` (and when choosing "No LLM" in guided mode), step 6 is skipped entirely and no claims are produced; the rest of the pipeline is unchanged. Rule-based deterministic claim patterns are a planned addition.
+Without `--llm-provider` (and when choosing "No LLM" in guided mode), LLM step 6 is skipped. Instead, **rule-based deterministic claim extraction** runs on each stored page: conservative sentence patterns for explicit claims (for a person: `works at`, `joined`, roles such as `is the CEO of`, `graduated from`, `published`; common: `founded in`, `headquartered in`, `provides/offers/...`, `acquired`/`bought`, `announced`/`launched`/`released`). The full sentence becomes the evidence quote with exact offsets, sentences containing `[REDACTED:` markers are skipped, and claims are capped by `llm.max_claims_per_page`. These patterns trade recall for precision; LLM mode is still available for broader extraction.
+
+After page processing the runner also:
+- proposes **identity links** between extracted sources using deterministic weighted signals and stores them as `proposed` only (never auto-confirmed), and
+- runs **cross-source verification** on claim findings: same subject/predicate/object on at least two independent registrable domains -> `corroborated`; same normalised subject/predicate with different objects -> `conflicting` (and listed as contradictions); otherwise `single_source`. Sensitive detector findings keep `directly_supported`.
 
 Reports show cost metrics (`cost_usd`, `max_cost_usd`, `cost_unknown_calls`, `cost_limit_reached`, `llm_skipped_budget`) in the summary and print cost warnings when caps cannot be enforced because pricing is missing. Costs are local estimates from your configured rates, not provider invoices.
 
 ### Findings
 
-The report's **Findings** section can contain two kinds:
+The report's **Findings** section can contain three kinds:
 
-- **Detector findings** (`extraction_method = "sensitive_detector"`, category `sensitive_personal`, sensitivity `restricted`): stored only in full scope with sensitive consent; redacted in exports by default.
-- **LLM claims** (`extraction_method = "llm"`): categories from the claim taxonomy (professional, employment, affiliation, social_profile, publication, business, corporate_registry, media, regulatory, photograph, other), sensitivity `public` or `professional`. Verification proves the quoted text exists verbatim in the source; it does not prove the claim is true, complete or representative. Reports state this explicitly and should be treated as machine-extracted leads.
+- **Detector findings** (`extraction_method = "sensitive_detector"`, category `sensitive_personal`, sensitivity `restricted`, verification `directly_supported`): stored only in full scope with sensitive consent; redacted in exports by default.
+- **LLM claims** (`extraction_method = "llm"`): categories from the claim taxonomy (professional, employment, affiliation, social_profile, publication, business, corporate_registry, media, regulatory, photograph, other), sensitivity `public` or `professional`.
+- **Deterministic claims** (`extraction_method = "deterministic"`): produced when no LLM is selected, using the conservative patterns above, with confidence 0.7 and the same quote/span fields.
+
+Claim findings start as directly supported by their verified quote, then receive a cross-source verification status: `corroborated`, `single_source` or `conflicting`. Quote verification proves the quoted text exists verbatim in the source; it does not prove the claim is true, complete or representative. Corroboration across independent domains is a heuristic signal, and contradictions are surfaced not resolved. Reports state these limits; treat claims as leads.
+
+### Identity review
+
+After extraction, identity links between extracted sources are proposed from transparent signals (weights/thresholds configurable in `[identity]`):
+- `author_matches_target` / `same_author`: bylines normalised (accents/punctuation stripped) and compared.
+- `same_domain`: same registrable publisher domain (weak hint; not an identity proof).
+- `context_match`: target context terms appear on both pages.
+- `target_domain_anchor`: both sources sit on the target domain (domain/email targets).
+- `handle_in_urls`: target username appears in both URL paths (username targets).
+- `title_mention`: target name appears in both titles (tiny weight; name-only pairs stay below threshold and produce no link).
+
+Links that reach `weak_possible` or `strong_possible` are stored with `status = proposed`, score, level and signal details. Clusters are computed **only** from links a human explicitly confirmed; proposed links never merge anything. Review from the CLI:
+
+```bash
+osint-scraper identity list <session-id>                    # proposed links awaiting review
+osint-scraper identity list <session-id> --all              # include confirmed/rejected
+osint-scraper identity clusters <session-id>                # confirmed clusters + unmerged sources
+osint-scraper identity confirm <link-id> --reason "..."
+osint-scraper identity reject <link-id> --reason "..."
+```
+
+Confirming sets `status = confirmed`, `reviewed_at` and a reason, writes an `identity_link_confirmed` audit event, and places both sources in the same confirmed cluster. Rejecting sets `status = rejected`, writes `identity_link_rejected`, and removes that link from cluster calculation (splitting if necessary). Reports show confirmed clusters, all links with status/signals, and this is also included in `report-v1` JSON under `identity`.
+
+### Source reliability and contradictions
+
+Every source gets a heuristic reliability tier and rationale, shown in the report:
+- `primary`: source is on the target's own domain (domain/email targets).
+- `official`: government/registry-style domain (e.g. `.gov`, `gov.uk`, `europa.eu`, `gc.ca`, `.mil`).
+- `social_or_directory`: known social/directory platform list (LinkedIn, GitHub, X, Reddit, etc.).
+- `unclassified`: no heuristic matched — explicitly not rated.
+
+This is a modest domain-based heuristic, not an authority ranking. The **Contradictions** report section lists claim groups where the same normalised subject+predicate has different objects, with the sources involved (`report-v1`: `verification.contradictions`).
 
 ## Sessions
 
