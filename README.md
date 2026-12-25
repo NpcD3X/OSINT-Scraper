@@ -43,8 +43,9 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Evidence archive ZIP + SHA-256 manifest + `sessions verify-archive` | Implemented |
 | Raw-snapshot TTL retention (`reporting.snapshot_ttl_days`, auto-prune and `sessions prune-snapshots`) | Implemented |
 | Near-duplicate page detection (SimHash, `sources.status = duplicate`, no duplicate claims/findings) | Implemented (configurable threshold) |
+| Bounded lead expansion from discovered identifiers (depth `max_expansion_rounds`, `research.max_expansion_queries_per_round`, full-scope contact gating) | Implemented (public domains/handles/orgs + full-scope email/phone; leads are candidates, never auto-merged) |
 | Property-based tests (Hypothesis), prompt-injection fixtures, CI dependency audit + licence check | Implemented |
-| Screenshot capture, optional Playwright browser extractor, lead expansion, persistent search cache | Planned |
+| Screenshot capture, optional Playwright browser extractor, persistent search cache | Planned |
 
 ## Installation
 
@@ -325,6 +326,7 @@ Consent is session-specific, recorded in the database and included in reports.
 - **Credentials and authentication secrets are never stored.** A separate detector finds private-key blocks, common token formats and `password: …`/`api_key = …` assignments; only spans are kept (never the value), they are redacted in **every** scope (including full scope and raw HTML snapshots before storage), never become findings/remediation items, and the audit trail records only a content-free `credentials_redacted` count.
 - Raw HTML snapshots are off by default and are only stored under full scope when `reporting.include_raw_snapshots = true`; snapshots are subject to `reporting.snapshot_ttl_days` pruning.
 - Near-duplicate pages (SimHash similarity `>= research.near_duplicate_threshold`, default 0.92, for text `>= research.near_duplicate_min_chars`, default 200) are stored as evidence with source status `duplicate` but do not produce duplicate sensitive findings, remediation items or claims. Set the threshold to `0` to disable.
+- Lead expansion reads the stored (already redacted outside full scope) text and claim objects; credentials, DOB/address/national-ID detections, platform domains and target-owned domains are never leads. Full-scope email/phone leads exist only with explicit sensitive consent and stay redacted in default exports; `leads` are never auto-confirmed as identity links.
 - External LLM egress in a full-scope session requires separate session consent for all page text; outside full scope external providers receive redacted text. Local Ollama keeps text on your machine.
 - If the search provider or a site is unreachable or blocked, the source is listed with its status; blocked requests are never bypassed or retried through another provider.
 
@@ -339,10 +341,12 @@ osint-scraper sessions report <session-id> --format markdown --include-sensitive
 osint-scraper sessions archive <session-id> --output session.zip
 osint-scraper sessions verify-archive session.zip
 osint-scraper sessions prune-snapshots --dry-run
+osint-scraper sessions leads <session-id>
 osint-scraper sessions delete <session-id> --yes
 ```
 
-- Reports include **Methodology**, **Coverage and gaps**, **Claim verification summary** (unconfirmed claims are listed), and **Privacy exposure summary** sections in addition to Session/Summary/Queries/Sources/Findings/Contradictions/Identity/Remediation. For a full-scope session with raw snapshots you may see `raw_snapshots_pruned`; credential-like spans are reported only as a count (`credentials_redacted`) and never as values.
+- Reports include **Methodology**, **Coverage and gaps**, **Leads**, **Claim verification summary** (unconfirmed claims are listed), and **Privacy exposure summary** sections in addition to Session/Summary/Queries/Sources/Findings/Contradictions/Identity/Remediation. For a full-scope session with raw snapshots you may see `raw_snapshots_pruned`; credential-like spans are reported only as a count (`credentials_redacted`) and never as values.
+- **Lead expansion:** after each research round, public identifiers from the freshly extracted, stored text become leads (`domain`, `handle`, `organisation`); in full scope only, detected email addresses and phone numbers also become leads. Depth presets set `max_expansion_rounds` (QUICK 0, STANDARD 1, DEEP 3), `research.max_expansion_queries_per_round` (default 5; 0 disables) caps leads used per round, and all normal query/page/time/cost budgets still apply. Expansion queries are tagged `expansion_<kind>` and use `site:<domain> "<target>"`, `"@handle" "<target>"`, `"<email>"`, `"<phone>"` or `"<target>" "<organisation>"`. Leads are search candidates, not confirmed identities, and no automated contact is performed. Email/phone leads and their derived query text are redacted in default exports (`[REDACTED:sensitive]`) and shown only in full-scope local views / `--include-sensitive` exports; `sessions leads <session-id>` lists leads with status `new`/`used`.
 - **Evidence archive (`sessions archive`):** writes a `0600` ZIP with `manifest.json` (schema `evidence-archive-v1`, SHA-256 + size for every member), `report.json`, `report.md` and referenced evidence blobs under `evidence/<sha256>.txt.gz`. It is **redacted by default**: non-full-scope stored blobs are already redacted and are included; a full-scope session's blobs (unredacted extracted text and raw HTML) are **omitted** unless `--include-sensitive` is passed. `sessions verify-archive` checks membership, unsafe/duplicate paths, sizes, SHA-256 digests and that `report.json`'s session id matches the manifest. Verification proves archive integrity, not that the underlying research is true.
 - **Raw-snapshot retention:** raw HTML snapshots older than `reporting.snapshot_ttl_days` (default 30) are pruned automatically at the end of a run and via `sessions prune-snapshots [--days N] [--dry-run]`. Pruning clears the source's `raw_hash`, deletes the blob only if no source still references it, writes a `raw_snapshots_pruned` audit event, and never touches extracted-text blobs. TTL `0` disables pruning.
 - The **Findings** section includes detector findings, verified LLM claims and rule-based deterministic claims, each with category, sensitivity, claim text, evidence quote, extraction method, verification status and source ID.
@@ -370,7 +374,7 @@ osint-scraper identity reject <link-id> --reason "different person"
 - Markdown and JSON exports are **redacted by default**. `--include-sensitive` only takes effect for full-scope sessions.
 - Export files are written with `0600` permissions.
 - `sessions delete` removes the session's database rows, identity links and any evidence blobs no longer referenced anywhere.
-- JSON reports use the versioned `report-v1` schema; claim fields, `identity` (links/clusters), `verification` (contradictions + `claim_summary`), `methodology`, `coverage` and `privacy_exposure` are part of the schema.
+- JSON reports use the versioned `report-v1` schema; claim fields, `identity` (links/clusters), `verification` (contradictions + `claim_summary`), `methodology`, `coverage`, `privacy_exposure`, `leads` and `queries[].redacted` are part of the schema.
 
 Other commands:
 
@@ -398,22 +402,24 @@ CLI → session + consent record → query planner (deterministic)
     → remediation items for sensitive findings (draft + guidance + status tracker)
     → raw-snapshot TTL pruning
     → soft cost-cap checks + local call ledger throughout
-    → terminal / Markdown / JSON report (with methodology, coverage gaps, claim and exposure summaries)
+    → terminal / Markdown / JSON report (with methodology, coverage gaps, leads, claim and exposure summaries)
 ```
+
+- **Rounds and lead expansion:** initial deterministic queries form round 0. After each round the runner discovers leads from sources created in that round (domains, `@handles`/social profile URLs, selected claim organisations, and email/phone in full scope only), persists new ones as `status = new`, and turns at most `research.max_expansion_queries_per_round` unused leads into expansion queries for the next round. `max_expansion_rounds` per preset bounds the number of expansion rounds (QUICK 0, STANDARD 1, DEEP 3); a lead becomes `used` only when its query is actually consumed from the query budget. Remaining query/page/time/cost budgets still apply, and if they block another expansion round the session ends `partial`. Leads from the final allowed round are recorded as `new` but not expanded. Expansion rounds write a count-only `lead_expansion_round` audit event; `leads_discovered`, `leads_used`, `expansion_queries_run` and `expansion_rounds_run` appear in the summary/coverage.
 
 - **QUICK / STANDARD / DEEP** presets control query, page and time limits. Defaults are 10 queries / 25 pages / 5 minutes, 40 / 100 / 15 minutes, and 120 / 300 / 30 minutes. Users can change them in `config.toml`.
 - **Claim modes:** selecting `--llm-provider` uses LLM claim extraction (with exact-quote verification). In deterministic no-LLM mode, conservative rule-based patterns extract explicit claims such as `works at`, `joined`, `founded in`, `headquartered in`, `acquired`, role-of statements and `published`. The full sentence is stored as the quote with exact offsets; sentences containing redaction markers are rejected.
 - **Identity links:** after extraction, source pairs are scored with transparent signals (`author_matches_target`, `same_author`, `same_domain`, `context_match`, `title_mention`, `target_domain_anchor`, `handle_in_urls`). Pairs reaching at least the weak threshold are stored as `proposed` links; name-only mentions are never enough, and pairs whose only signals are `same_domain` + `title_mention` (different pages on the same publisher site) are not proposed — a link needs at least one stronger identity signal. Only `identity confirm` forms clusters; `identity reject` or re-review recalculates them, and decisions are audited.
 - When a limit (including a cost cap) is reached the run ends gracefully as `partial` and the report says so.
 - Near-duplicate detection compares the readable text of pages extracted in the same session; the first page is processed normally and later similar pages are recorded with `status = duplicate` and a reason naming the earlier source and similarity. Duplicate pages still have redacted evidence stored and still respect consent/raw-snapshot rules, but they do not create duplicate sensitive findings, remediation items or claims.
-- Lead expansion from discovered identifiers, optional Playwright extraction, screenshots and extra remediation playbooks are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md). Failed TinyFetch attempts are logged in `provider_calls` and excluded from cost (only successful calls are costed); TinyFish pricing still has to be configured by the user (no vendor prices are hardcoded; `per_call_usd = 0.0` is valid for the free allowance).
+- Optional Playwright extraction, screenshots, persistent search-result caching, lead review/dismissal UI and extra remediation playbooks are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md). Failed TinyFetch attempts are logged in `provider_calls` and excluded from cost (only successful calls are costed); TinyFish pricing still has to be configured by the user (no vendor prices are hardcoded; `per_call_usd = 0.0` is valid for the free allowance).
 
 ## Data and privacy
 
 - Default locations follow XDG: `~/.config/osint-scraper/` for config and `~/.local/share/osint-scraper/` for the SQLite database, evidence blobs and logs. Set `OSINT_SCRAPER_HOME` to keep everything under one directory.
 - Directories are created with `0700` permissions; config, database, logs, blobs and exports use `0600`.
 - No telemetry, no cloud storage requirement, no automatic report sharing. Outbound network traffic only goes to configured providers (including the selected external LLM, if any) and the public pages being researched.
-- Reports, Markdown/JSON exports and evidence archives are redacted by default; `--include-sensitive` only works for full-scope sessions and is still an explicit per-export opt-in. Archive files are written `0600` and carry a SHA-256 manifest verifiable with `sessions verify-archive`.
+- Reports, Markdown/JSON exports and evidence archives are redacted by default; `--include-sensitive` only works for full-scope sessions and is still an explicit per-export opt-in. Sensitive email/phone leads and the expansion queries derived from them are redacted unless visibly included in a full-scope local view or explicit export. Archive files are written `0600` and carry a SHA-256 manifest verifiable with `sessions verify-archive`.
 - Raw HTML snapshots (optional, full scope only) are removed after `reporting.snapshot_ttl_days` (default 30); extracted-text evidence is kept until you delete the session.
 - The SQLite database is not encrypted at rest. Use full-disk encryption for sensitive local archives; see [docs/threat-model.md](docs/threat-model.md).
 
@@ -441,7 +447,7 @@ uv run pip-audit
 uv run python scripts/check_licenses.py
 ```
 
-Tests (315) never make live network requests: provider calls use `httpx.MockTransport`, DNS uses a fake resolver, LLM tests use an in-memory fake provider, and the research engine is exercised end-to-end with a deterministic mock search provider and local HTML fixtures. Property-based tests use Hypothesis; prompt-injection fixtures cover the LLM claim extractor; CI runs lint, mypy, pytest on Python 3.12 and 3.13, `pip-audit` and the dependency licence check (allowlist in `scripts/check_licenses.py`).
+Tests (328) never make live network requests: provider calls use `httpx.MockTransport`, DNS uses a fake resolver, LLM tests use an in-memory fake provider, and the research engine is exercised end-to-end with a deterministic mock search provider and local HTML fixtures. Property-based tests use Hypothesis; prompt-injection fixtures cover the LLM claim extractor; CI runs lint, mypy, pytest on Python 3.12 and 3.13, `pip-audit` and the dependency licence check (allowlist in `scripts/check_licenses.py`).
 
 ## Licence
 

@@ -4,6 +4,17 @@ All notable changes to OSINT-Scraper are documented here. The project follows se
 
 ## [Unreleased]
 
+### Added — lead expansion
+
+- Bounded lead expansion (`engine/leads.py`) using the existing `leads` table and depth `max_expansion_rounds` (QUICK 0, STANDARD 1, DEEP 3):
+  - discovery after each round from stored text of newly extracted sources (domains, `@handles`/GitHub-GitLab-X-Instagram-Reddit-LinkedIn profile URL paths, and selected claim-object organisations; email/phone only in full sensitive scope via detector + explicit scope gate; DOB/address/national-ID and credential spans never become leads);
+  - new config `research.max_expansion_queries_per_round` (default 5, range 0–50; 0 disables discovery/expansion); leads persist as `new` deduped per session, max 12/source, and become `used` only when their query is consumed from the budget;
+  - expansion queries `site:<domain> "<target>"`, `"@handle" "<target>"`, `"<email>"`, `"<phone>"`, `"<target>" "<organisation>"` with families `expansion_<kind>`, deduped against all initial/expansion query text;
+  - rounds still obey query/page/time/cost budgets; budget blocking a possible next round makes the session `partial`; leads from the final allowed round are recorded but not expanded; each scheduled round writes a count-only `lead_expansion_round` audit event;
+  - summary/coverage fields `leads_discovered`, `leads_used`, `expansion_queries_run`, `expansion_rounds_run`; report `Leads` section/table and JSON `leads[]`/`queries[].redacted`; `sessions leads <session-id>` command; email/phone leads and their derived query text are redacted in default exports/full-scope redacted views and shown only in full-scope local views or `--include-sensitive` exports.
+- Tests: lead discovery/query-template unit tests and runner expansion regression tests (STANDARD round, per-round cap, QUICK zero rounds, zero cap disable, DEEP 3-round chain, query-budget partial, full-scope sensitive lead redaction, CLI `sessions leads`). Total now 328 (was 315).
+- Docs: ADR 0009 plus README, architecture, usage, configuration, threat model and roadmap updates.
+
 ### Added — research engine and providers
 
 - Failed TinyFetch fallback attempts are now logged in `provider_calls` (`kind="extraction"`, `status="failed"`, attempt number, latency, error, no cost) via a per-run attempt sink on `HybridExtractor`; successful call logging/costing is unchanged.
@@ -26,7 +37,7 @@ All notable changes to OSINT-Scraper are documented here. The project follows se
 
 - Lazy CLI imports: `--version` is short-circuited (~0.28 s), `build_app(only=...)` registers only the requested command group, extraction dependencies load lazily, and report renderers import on demand (`config path` ~1.65 s, down from ~2.15 s).
 - CI: `actions/checkout@v7` and `astral-sh/setup-uv@v7`; `pip-audit` added to dev dependencies and run in CI on Python 3.12/3.13; `scripts/check_licenses.py` licence allowlist check added; all tests remain mocked/fast.
-- Tests: 315 total (was 285). Added Hypothesis property tests (`tests/test_properties.py`) for URL canonicalisation, redaction, credentials and budgets; prompt-injection fixtures (`tests/test_prompt_injection.py`); archive/retention/near-duplicate/PII/reporting-summary/TinyFetch-failure tests.
+- Tests: 328 total (was 285 at the start of this cycle). Added Hypothesis property tests (`tests/test_properties.py`) for URL canonicalisation, redaction, credentials and budgets; prompt-injection fixtures (`tests/test_prompt_injection.py`); archive/retention/near-duplicate/PII/reporting-summary/TinyFetch-failure tests; and lead-expansion unit/runner/CLI tests (`tests/test_leads.py`, `tests/test_lead_expansion.py`).
 - Docs: README, `docs/architecture.md`, `docs/usage.md`, `docs/configuration.md`, `docs/providers.md`, `docs/threat-model.md`, `docs/roadmap.md`, `CONTRIBUTING.md`, `SECURITY.md` and ADR 0008 updated.
 
 ### Earlier on main (already in 0.1.0 alpha)
@@ -36,4 +47,4 @@ All notable changes to OSINT-Scraper are documented here. The project follows se
 
 ### Known gaps / planned
 
-- Lead expansion (`max_expansion_rounds` unused), persistent search-result cache, optional Playwright extractor and screenshots, site-specific remediation playbooks, scheduled rechecks, tracker export, archive screenshot integration, DNS-pinning SSRF improvement, optional SQLCipher evaluation, audit-log hash chaining, live LLM smoke test.
+- Persistent search-result cache, lead review/dismissal UI (dismissing noisy `new` leads/per-kind caps), optional Playwright extractor and screenshots, site-specific remediation playbooks, scheduled rechecks, tracker export, archive screenshot integration, DNS-pinning SSRF improvement, optional SQLCipher evaluation, audit-log hash chaining, live LLM smoke test.
