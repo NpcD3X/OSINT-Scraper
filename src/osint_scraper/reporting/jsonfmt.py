@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from typing import Any
 
 from osint_scraper import __version__
@@ -28,6 +29,8 @@ def report_to_dict(report: ReportData) -> dict[str, Any]:
         "tool": {"name": "osint-scraper", "version": __version__},
         "generated_at": report.generated_at.isoformat(),
         "include_sensitive": report.include_sensitive,
+        "methodology": asdict(report.methodology),
+        "coverage": asdict(report.coverage),
         "session": {
             "id": session.id,
             "target_kind": session.target_kind,
@@ -149,7 +152,9 @@ def report_to_dict(report: ReportData) -> dict[str, Any]:
             "contradictions": [
                 contradiction.as_dict() for contradiction in report.contradictions
             ],
+            "claim_summary": asdict(report.claim_summary),
         },
+        "privacy_exposure": asdict(report.privacy_exposure),
         "remediation": [
             {
                 "id": item.id,

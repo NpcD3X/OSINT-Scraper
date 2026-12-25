@@ -100,6 +100,54 @@ def render_markdown(report: ReportData) -> str:
                 lines.append(f"| {key} | {_cell(summary[key])} |")
         lines.append("")
 
+    methodology = report.methodology
+    lines.append("## Methodology")
+    lines.append("")
+    lines.append("| Aspect | Value |")
+    lines.append("| --- | --- |")
+    methodology_rows = [
+        ("Policy profile", methodology.policy_profile),
+        ("Sensitive scope", methodology.sensitive_scope),
+        ("Purpose", methodology.purpose),
+        ("Relationship", methodology.relationship),
+        ("Search provider", methodology.search_provider or "-"),
+        (
+            "Search fallback providers",
+            ", ".join(methodology.fallback_search_providers) or "-",
+        ),
+        (
+            "Claim extraction mode",
+            (
+                f"llm ({methodology.llm_provider})"
+                if methodology.claim_extraction_mode == "llm"
+                else "deterministic rule-based (no LLM)"
+            ),
+        ),
+        (
+            "External-AI sensitive egress consent",
+            "yes" if methodology.external_llm_sensitive_consent else "no",
+        ),
+        ("Page concurrency", methodology.concurrency),
+        ("Provider retry attempts", methodology.retry_max_attempts),
+        (
+            "Extraction fallback min chars",
+            methodology.extraction_fallback_min_chars
+            if methodology.extraction_fallback_min_chars is not None
+            else "-",
+        ),
+        ("Pipeline steps", " → ".join(methodology.pipeline_steps)),
+    ]
+    for method_key, method_value in methodology_rows:
+        lines.append(f"| {method_key} | {_cell(method_value)} |")
+    lines.append("")
+    lines.append(
+        "_This section records how the session was run. Claim verification proves exact-quote "
+        "existence and cross-source consistency, not truth; identity links are never "
+        "auto-merged; remediation status is tracked manually except `verified_removed`, which "
+        "only a successful recheck can set._"
+    )
+    lines.append("")
+
     lines.append("## Queries")
     lines.append("")
     if report.queries:
@@ -130,6 +178,44 @@ def render_markdown(report: ReportData) -> str:
         lines.append("_No sources were examined._")
     lines.append("")
 
+    coverage = report.coverage
+    lines.append("## Coverage and gaps")
+    lines.append("")
+    lines.append(
+        "_Coverage reflects only the queries and sources examined in this session; it is not "
+        "evidence of absence elsewhere._"
+    )
+    lines.append("")
+    lines.append("| Coverage metric | Value |")
+    lines.append("| --- | --- |")
+    for cov_key, cov_value in (
+        ("queries planned", coverage.queries_planned),
+        ("queries run", coverage.queries_run),
+        ("queries failed", coverage.queries_failed),
+        ("search hits", coverage.search_hits),
+        ("sources attempted", coverage.sources_attempted),
+        ("sources extracted", coverage.sources_extracted),
+        ("sources blocked by robots.txt", coverage.sources_blocked_robots),
+        ("sources blocked by policy", coverage.sources_blocked_policy),
+        ("sources failed", coverage.sources_failed),
+        ("distinct extracted domains", coverage.distinct_domains),
+    ):
+        lines.append(f"| {cov_key} | {cov_value} |")
+    if coverage.source_status_counts:
+        status_line = ", ".join(
+            f"{status}: {count}" for status, count in coverage.source_status_counts.items()
+        )
+        lines.append(f"| source status counts | {_cell(status_line)} |")
+    lines.append("")
+    if coverage.gaps:
+        lines.append("**Coverage gaps and limitations:**")
+        lines.append("")
+        for gap in coverage.gaps:
+            lines.append(f"- {_cell(gap)}")
+    else:
+        lines.append("_No specific coverage gaps were recorded for this session._")
+    lines.append("")
+
     lines.append("## Findings")
     lines.append("")
     if report.findings:
@@ -152,6 +238,42 @@ def render_markdown(report: ReportData) -> str:
             )
     else:
         lines.append("_No findings were recorded._")
+    lines.append("")
+
+    claims_summary = report.claim_summary
+    lines.append("## Claim verification summary")
+    lines.append("")
+    if claims_summary.total:
+        lines.append("| Verification status | Claims |")
+        lines.append("| --- | --- |")
+        for label, count in (
+            ("corroborated (≥2 independent registrable domains)", claims_summary.corroborated),
+            ("single_source", claims_summary.single_source),
+            ("conflicting", claims_summary.conflicting),
+            ("other / unverified", claims_summary.other),
+        ):
+            lines.append(f"| {_cell(label)} | {count} |")
+        lines.append("")
+        lines.append(
+            f"**Unconfirmed claims (not corroborated):** {len(claims_summary.unconfirmed_claim_ids)} "
+            f"of {claims_summary.total} claim(s). Single-source claims are leads, not verified "
+            "facts; conflicting claims are listed under Contradictions."
+        )
+        if claims_summary.unconfirmed_claim_ids:
+            findings_by_id = {finding.id: finding for finding in report.findings}
+            lines.append("")
+            lines.append("| Claim ID | Status | Claim | Source |")
+            lines.append("| --- | --- | --- | --- |")
+            for finding_id in claims_summary.unconfirmed_claim_ids:
+                claim_finding = findings_by_id.get(finding_id)
+                if claim_finding is None:
+                    continue
+                lines.append(
+                    f"| {_cell(claim_finding.id)} | {_cell(claim_finding.verification_status)} | "
+                    f"{_cell(claim_finding.text)} | {_cell(claim_finding.source_id)} |"
+                )
+    else:
+        lines.append("_No claim findings were extracted in this session._")
     lines.append("")
 
     lines.append("## Contradictions")
@@ -243,6 +365,36 @@ def render_markdown(report: ReportData) -> str:
             )
     else:
         lines.append("_No remediation items._")
+    lines.append("")
+
+    exposure = report.privacy_exposure
+    lines.append("## Privacy exposure summary")
+    lines.append("")
+    if exposure.sensitive_findings or exposure.remediation_total:
+        lines.append("| Exposure metric | Value |")
+        lines.append("| --- | --- |")
+        lines.append(f"| sensitive findings stored | {exposure.sensitive_findings} |")
+        lines.append(f"| remediation items | {exposure.remediation_total} |")
+        lines.append(f"| open remediation items | {exposure.open_items} |")
+        lines.append(f"| verified removed (recheck only) | {exposure.verified_removed} |")
+        if exposure.remediation_by_status:
+            lines.append(
+                f"| by remediation status | {_cell(', '.join(f'{k}: {v}' for k, v in exposure.remediation_by_status.items()))} |"
+            )
+        if exposure.remediation_by_exposure_type:
+            lines.append(
+                f"| by exposure type | {_cell(', '.join(f'{k}: {v}' for k, v in exposure.remediation_by_exposure_type.items()))} |"
+            )
+        lines.append(
+            f"| sensitive values shown in this report | {'yes (full-scope export requested)' if exposure.unredacted_in_this_report else 'no (redacted)'} |"
+        )
+        lines.append("")
+        lines.append(
+            "_Only a successful `remediation recheck` sets `verified_removed`, and only for the "
+            "checked source URL at that time. A submitted request is not proof of removal._"
+        )
+    else:
+        lines.append("_No sensitive findings or remediation items were recorded in this session._")
     lines.append("")
 
     lines.append("## Notes and limitations")

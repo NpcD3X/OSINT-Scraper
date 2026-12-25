@@ -3,14 +3,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from osint_scraper.domain.enums import SensitiveScope, Sensitivity, TargetKind
+from osint_scraper.domain.enums import (
+    SensitiveScope,
+    Sensitivity,
+    SessionStatus,
+    SourceStatus,
+    TargetKind,
+)
 from osint_scraper.domain.models import Target
 from osint_scraper.errors import ReportError
 from osint_scraper.identity.resolution import IdentityCluster, confirmed_clusters
 from osint_scraper.storage.models import (
+    AuditEventRow,
     ConsentRow,
     FindingRow,
     IdentityLinkRow,
@@ -50,6 +58,63 @@ class FindingView:
 
 
 @dataclass(frozen=True)
+class CoverageSummary:
+    queries_planned: int
+    queries_run: int
+    queries_failed: int
+    search_hits: int
+    sources_attempted: int
+    sources_extracted: int
+    sources_blocked_robots: int
+    sources_blocked_policy: int
+    sources_failed: int
+    distinct_domains: int
+    source_status_counts: dict[str, int] = field(default_factory=dict)
+    gaps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ClaimVerificationSummary:
+    total: int
+    directly_supported: int
+    single_source: int
+    corroborated: int
+    conflicting: int
+    other: int
+    unconfirmed_claim_ids: tuple[str, ...] = ()
+    corroborated_claim_ids: tuple[str, ...] = ()
+    conflicting_claim_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PrivacyExposureSummary:
+    sensitive_findings: int
+    remediation_total: int
+    remediation_by_status: dict[str, int] = field(default_factory=dict)
+    remediation_by_exposure_type: dict[str, int] = field(default_factory=dict)
+    open_items: int = 0
+    verified_removed: int = 0
+    unredacted_in_this_report: bool = False
+
+
+@dataclass(frozen=True)
+class MethodologyInfo:
+    policy_profile: str
+    sensitive_scope: str
+    purpose: str
+    relationship: str
+    search_provider: str | None
+    fallback_search_providers: tuple[str, ...]
+    llm_provider: str | None
+    claim_extraction_mode: str
+    external_llm_sensitive_consent: bool
+    concurrency: int
+    retry_max_attempts: int
+    extraction_fallback_min_chars: int | None
+    pipeline_steps: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ReportData:
     session: SessionRow
     consent: ConsentRow | None
@@ -63,6 +128,10 @@ class ReportData:
     remediation_items: list[RemediationRow]
     include_sensitive: bool
     generated_at: datetime
+    coverage: CoverageSummary
+    claim_summary: ClaimVerificationSummary
+    privacy_exposure: PrivacyExposureSummary
+    methodology: MethodologyInfo
 
 
 def _finding_view(row: FindingRow, *, include_sensitive: bool) -> FindingView:
@@ -87,6 +156,189 @@ def _finding_view(row: FindingRow, *, include_sensitive: bool) -> FindingView:
         evidence_span_start=row.evidence_span_start,
         evidence_span_end=row.evidence_span_end,
         redacted=redact,
+    )
+
+
+_CLAIM_METHODS = frozenset({"llm", "deterministic"})
+_UNCONFIRMED_STATUSES = frozenset(
+    {"single_source", "conflicting", "possible_match", "unverified"}
+)
+_SENSITIVE_LEVELS = frozenset({Sensitivity.PERSONAL.value, Sensitivity.RESTRICTED.value})
+
+
+def _build_coverage(
+    session: SessionRow, queries: list[QueryRow], sources: list[SourceRow]
+) -> CoverageSummary:
+    summary = session.summary or {}
+    status_counts = Counter(source.status for source in sources)
+    blocked_robots = status_counts[SourceStatus.BLOCKED_ROBOTS.value]
+    blocked_policy = status_counts[SourceStatus.BLOCKED_POLICY.value]
+    failed = (
+        status_counts[SourceStatus.FETCH_FAILED.value]
+        + status_counts[SourceStatus.UNSUPPORTED.value]
+        + status_counts[SourceStatus.EXTRACTION_FAILED.value]
+    )
+    extracted = status_counts[SourceStatus.EXTRACTED.value]
+    queries_failed = sum(1 for query in queries if query.status == "failed")
+    queries_run = int(summary.get("queries_run", len(queries)))
+    queries_planned = int(summary.get("queries_planned", queries_run))
+    search_hits = int(summary.get("search_hits", 0))
+    domains = {source.domain for source in sources if source.status == SourceStatus.EXTRACTED.value and source.domain}
+
+    gaps: list[str] = []
+    if queries_run == 0:
+        gaps.append("No queries were run (budget exhausted or no provider available).")
+    elif queries_planned > queries_run:
+        gaps.append(
+            f"Only {queries_run} of {queries_planned} planned queries were executed; "
+            "the remaining queries were skipped by a budget or earlier failure."
+        )
+    if queries_failed:
+        gaps.append(f"{queries_failed} query(ies) failed; see the Queries table for errors.")
+    if blocked_robots:
+        gaps.append(
+            f"{blocked_robots} source(s) were disallowed by robots.txt and were not fetched or "
+            "sent to any fallback extractor."
+        )
+    if blocked_policy:
+        gaps.append(
+            f"{blocked_policy} source(s) were blocked by the URL/SSRF/content policy and were "
+            "not fetched or sent to any fallback extractor."
+        )
+    if failed:
+        gaps.append(f"{failed} source(s) could not be fetched, parsed or extracted.")
+    if extracted == 0:
+        gaps.append("No sources were successfully extracted in this session.")
+    if summary.get("llm_pages_skipped_egress"):
+        gaps.append(
+            f"{summary['llm_pages_skipped_egress']} page(s) were skipped for the external LLM "
+            "because full-scope text lacked external-AI egress consent."
+        )
+    if summary.get("llm_skipped_budget"):
+        gaps.append(
+            f"{summary['llm_skipped_budget']} page(s) were skipped for LLM claim extraction "
+            "because the cost cap was reached."
+        )
+    if summary.get("llm_errors"):
+        gaps.append(f"{summary['llm_errors']} LLM claim-extraction call(s) failed (non-fatal).")
+    if session.status in {SessionStatus.PARTIAL.value, SessionStatus.FAILED.value} or summary.get(
+        "hit_limit"
+    ):
+        gaps.append(
+            f"Session status is '{session.status}': coverage is incomplete and may be limited "
+            "by budget, policy blocking, provider errors or the time limit."
+        )
+    if session.error:
+        gaps.append(f"Session error: {session.error}")
+    return CoverageSummary(
+        queries_planned=queries_planned,
+        queries_run=queries_run,
+        queries_failed=queries_failed,
+        search_hits=search_hits,
+        sources_attempted=len(sources),
+        sources_extracted=extracted,
+        sources_blocked_robots=blocked_robots,
+        sources_blocked_policy=blocked_policy,
+        sources_failed=failed,
+        distinct_domains=len(domains),
+        source_status_counts=dict(sorted(status_counts.items())),
+        gaps=tuple(gaps),
+    )
+
+
+def _build_claim_summary(findings: list[FindingView]) -> ClaimVerificationSummary:
+    claims = [
+        finding
+        for finding in findings
+        if finding.claim_predicate is not None or finding.extraction_method in _CLAIM_METHODS
+    ]
+    counts = Counter(finding.verification_status for finding in claims)
+    known = {"directly_supported", "single_source", "corroborated", "conflicting"}
+    other = sum(count for status, count in counts.items() if status not in known)
+    return ClaimVerificationSummary(
+        total=len(claims),
+        directly_supported=counts["directly_supported"],
+        single_source=counts["single_source"],
+        corroborated=counts["corroborated"],
+        conflicting=counts["conflicting"],
+        other=other,
+        unconfirmed_claim_ids=tuple(
+            finding.id for finding in claims if finding.verification_status in _UNCONFIRMED_STATUSES
+        ),
+        corroborated_claim_ids=tuple(
+            finding.id for finding in claims if finding.verification_status == "corroborated"
+        ),
+        conflicting_claim_ids=tuple(
+            finding.id for finding in claims if finding.verification_status == "conflicting"
+        ),
+    )
+
+
+def _build_privacy_exposure(
+    findings: list[FindingView],
+    remediation_items: list[RemediationRow],
+    *,
+    include_sensitive: bool,
+) -> PrivacyExposureSummary:
+    sensitive_findings = sum(1 for f in findings if f.sensitivity in _SENSITIVE_LEVELS)
+    by_status = Counter(item.status for item in remediation_items)
+    by_exposure = Counter(item.exposure_type for item in remediation_items)
+    verified_removed = by_status.get("verified_removed", 0)
+    return PrivacyExposureSummary(
+        sensitive_findings=sensitive_findings,
+        remediation_total=len(remediation_items),
+        remediation_by_status=dict(sorted(by_status.items())),
+        remediation_by_exposure_type=dict(sorted(by_exposure.items())),
+        open_items=len(remediation_items) - verified_removed,
+        verified_removed=verified_removed,
+        unredacted_in_this_report=include_sensitive,
+    )
+
+
+def _build_methodology(
+    session: SessionRow,
+    consent: ConsentRow | None,
+    audit_events: list[AuditEventRow],
+) -> MethodologyInfo:
+    config = session.config_snapshot or {}
+    research = config.get("research", {}) if isinstance(config, dict) else {}
+    retry = research.get("retry", {}) if isinstance(research, dict) else {}
+    started = next(
+        (event for event in audit_events if event.event == "session_started"), None
+    )
+    fallbacks: list[str] = []
+    if started is not None and isinstance(started.details, dict):
+        raw_fallbacks = started.details.get("fallback_search_providers")
+        if isinstance(raw_fallbacks, list):
+            fallbacks = [str(name) for name in raw_fallbacks]
+    min_chars = research.get("extraction_fallback_min_chars") if isinstance(research, dict) else None
+    return MethodologyInfo(
+        policy_profile=consent.policy_profile if consent is not None else "strict",
+        sensitive_scope=session.sensitive_scope,
+        purpose=session.purpose,
+        relationship=session.relationship,
+        search_provider=session.search_provider,
+        fallback_search_providers=tuple(fallbacks),
+        llm_provider=session.llm_provider,
+        claim_extraction_mode="llm" if session.llm_provider else "deterministic",
+        external_llm_sensitive_consent=bool(consent.external_llm_sensitive) if consent else False,
+        concurrency=int(research.get("concurrency", 1)) if isinstance(research, dict) else 1,
+        retry_max_attempts=int(retry.get("max_attempts", 1)) if isinstance(retry, dict) else 1,
+        extraction_fallback_min_chars=(
+            int(min_chars) if isinstance(min_chars, int) and not isinstance(min_chars, bool) else None
+        ),
+        pipeline_steps=(
+            "query_planning",
+            "search_with_retry_and_fallback",
+            "policy_bound_fetch_and_extraction",
+            "sensitive_detection_and_credential_redaction",
+            "evidence_storage",
+            "claim_extraction_and_exact_quote_verification",
+            "identity_link_proposal",
+            "cross_source_verification",
+            "remediation_item_generation",
+            "reporting",
+        ),
     )
 
 
@@ -123,17 +375,27 @@ def build_report(
         source.id: assess_source_reliability(source, target) for source in sources
     }
     contradictions = find_contradictions(raw_findings, sources)
+    queries = storage.list_queries(session_id)
+    remediation_items = storage.list_remediation_items(session_id)
+    consent = storage.get_consent(session_id)
+    audit_events = storage.list_audit_events(session_id)
     return ReportData(
         session=session,
-        consent=storage.get_consent(session_id),
-        queries=storage.list_queries(session_id),
+        consent=consent,
+        queries=queries,
         sources=sources,
         findings=findings,
         identity_links=identity_links,
         identity_clusters=confirmed_clusters(sources, identity_links),
         source_reliability=source_reliability,
         contradictions=contradictions,
-        remediation_items=storage.list_remediation_items(session_id),
+        remediation_items=remediation_items,
         include_sensitive=can_include,
         generated_at=datetime.now(UTC),
+        coverage=_build_coverage(session, queries, sources),
+        claim_summary=_build_claim_summary(findings),
+        privacy_exposure=_build_privacy_exposure(
+            findings, remediation_items, include_sensitive=can_include
+        ),
+        methodology=_build_methodology(session, consent, audit_events),
     )

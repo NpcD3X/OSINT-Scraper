@@ -99,6 +99,37 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         for warning in summary.get("cost_warnings", []) or []:
             console.print(f"[yellow]Cost warning:[/yellow] {escape(str(warning))}")
 
+    methodology = report.methodology
+    method_table = Table(title="Methodology", show_header=False)
+    method_table.add_column("Aspect", style="bold")
+    method_table.add_column("Value")
+    method_rows = [
+        ("Policy profile", methodology.policy_profile),
+        ("Sensitive scope", methodology.sensitive_scope),
+        (
+            "Claim extraction",
+            f"llm ({methodology.llm_provider})"
+            if methodology.claim_extraction_mode == "llm"
+            else "deterministic rule-based (no LLM)",
+        ),
+        (
+            "External-AI sensitive egress consent",
+            "yes" if methodology.external_llm_sensitive_consent else "no",
+        ),
+        (
+            "Search provider / fallbacks",
+            f"{methodology.search_provider or '-'} / "
+            f"{', '.join(methodology.fallback_search_providers) or '-'}",
+        ),
+        (
+            "Concurrency / retry attempts",
+            f"{methodology.concurrency} / {methodology.retry_max_attempts}",
+        ),
+    ]
+    for key, value in method_rows:
+        method_table.add_row(escape(key), escape(str(value)))
+    console.print(method_table)
+
     if report.queries:
         qtable = Table(title="Queries", show_lines=False)
         qtable.add_column("#", justify="right")
@@ -139,6 +170,27 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
     else:
         console.print("No sources were examined.")
 
+    coverage = report.coverage
+    cov_table = Table(title="Coverage and gaps", show_header=False)
+    cov_table.add_column("Metric", style="bold")
+    cov_table.add_column("Value", justify="right")
+    for cov_key, cov_value in (
+        ("queries planned", coverage.queries_planned),
+        ("queries run", coverage.queries_run),
+        ("queries failed", coverage.queries_failed),
+        ("search hits", coverage.search_hits),
+        ("sources attempted", coverage.sources_attempted),
+        ("sources extracted", coverage.sources_extracted),
+        ("blocked by robots.txt", coverage.sources_blocked_robots),
+        ("blocked by policy", coverage.sources_blocked_policy),
+        ("sources failed", coverage.sources_failed),
+        ("distinct extracted domains", coverage.distinct_domains),
+    ):
+        cov_table.add_row(escape(cov_key), str(cov_value))
+    console.print(cov_table)
+    for gap in coverage.gaps:
+        console.print(f"[yellow]Coverage gap:[/yellow] {escape(gap)}")
+
     if report.findings:
         ftable = Table(title="Findings")
         ftable.add_column("Category")
@@ -159,6 +211,24 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         console.print(ftable)
     else:
         console.print("No findings were recorded.")
+
+    claims_summary = report.claim_summary
+    if claims_summary.total:
+        claim_table = Table(title="Claim verification summary", show_header=False)
+        claim_table.add_column("Status", style="bold")
+        claim_table.add_column("Claims", justify="right")
+        claim_table.add_row("corroborated", str(claims_summary.corroborated))
+        claim_table.add_row("single_source", str(claims_summary.single_source))
+        claim_table.add_row("conflicting", str(claims_summary.conflicting))
+        claim_table.add_row("other / unverified", str(claims_summary.other))
+        console.print(claim_table)
+        console.print(
+            f"[dim]Unconfirmed claims (not corroborated): "
+            f"{len(claims_summary.unconfirmed_claim_ids)} of {claims_summary.total}. "
+            "Single-source claims are leads, not verified facts.[/dim]"
+        )
+    else:
+        console.print("No claim findings were extracted in this session.")
 
     if report.contradictions:
         ctable = Table(title="Contradictions (conflicting objects for the same subject/predicate)")
@@ -246,3 +316,17 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             "[dim]Draft/guidance: osint-scraper remediation show <item-id>; update status: "
             "remediation status <item-id> <status>; verify: remediation recheck <item-id>.[/dim]"
         )
+
+    exposure = report.privacy_exposure
+    if exposure.sensitive_findings or exposure.remediation_total:
+        exp_table = Table(title="Privacy exposure summary", show_header=False)
+        exp_table.add_column("Metric", style="bold")
+        exp_table.add_column("Value", justify="right")
+        exp_table.add_row("sensitive findings", str(exposure.sensitive_findings))
+        exp_table.add_row("remediation items", str(exposure.remediation_total))
+        exp_table.add_row("open remediation items", str(exposure.open_items))
+        exp_table.add_row("verified removed (recheck only)", str(exposure.verified_removed))
+        exp_table.add_row(
+            "sensitive values shown", "yes" if exposure.unredacted_in_this_report else "no (redacted)"
+        )
+        console.print(exp_table)
