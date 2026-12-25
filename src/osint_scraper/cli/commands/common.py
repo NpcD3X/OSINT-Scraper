@@ -9,8 +9,6 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 
-from osint_scraper.reporting.builder import build_report
-from osint_scraper.reporting.terminal import render_terminal
 from osint_scraper.storage.repository import Storage
 
 
@@ -26,5 +24,10 @@ def print_terminal_report(
     include_sensitive: bool = False,
     console: Console | None = None,
 ) -> None:
+    # Imported here so lightweight commands (config, providers, doctor) do not pay
+    # the cost of importing every report renderer at CLI start-up.
+    from osint_scraper.reporting.builder import build_report
+    from osint_scraper.reporting.terminal import render_terminal
+
     report = build_report(storage, session_id, include_sensitive=include_sensitive)
     render_terminal(report, console=console or Console())

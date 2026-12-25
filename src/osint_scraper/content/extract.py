@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
-import trafilatura
-from selectolax.lexbor import LexborHTMLParser
+# Heavy HTML/readability dependencies are imported lazily inside extract_page so
+# CLI commands that never extract pages (config, providers, doctor, ...) start
+# faster. They are process-cached after the first use.
 
 _WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
@@ -38,7 +40,7 @@ def _clean(value: str | None, *, max_len: int | None = None) -> str | None:
     return cleaned
 
 
-def _meta_content(parser: LexborHTMLParser, selector: str) -> str | None:
+def _meta_content(parser: Any, selector: str) -> str | None:
     node = parser.css_first(selector)
     if node is None:
         return None
@@ -71,6 +73,9 @@ def extract_page(
             site_name=None,
             description=None,
         )
+
+    import trafilatura
+    from selectolax.lexbor import LexborHTMLParser
 
     parser = LexborHTMLParser(content)
     metadata = trafilatura.extract_metadata(content, default_url=url)

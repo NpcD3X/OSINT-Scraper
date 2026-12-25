@@ -23,6 +23,7 @@ from osint_scraper.content.detectors.pii import (
 )
 from osint_scraper.content.extract import ExtractionError
 from osint_scraper.content.fetcher import FetchBlocked, FetchFailed, FetchUnsupported
+from osint_scraper.content.similarity import NearDuplicateIndex
 from osint_scraper.costs import compute_call_cost, pricing_configured
 from osint_scraper.domain.enums import (
     FindingCategory,
@@ -124,6 +125,7 @@ class RunSummary:
     remediation_items_created: int = 0
     raw_snapshots_pruned: int = 0
     credentials_redacted: int = 0
+    sources_duplicate: int = 0
     hit_limit: bool = False
     error: str | None = None
 
@@ -467,6 +469,8 @@ class ResearchRunner:
         external_llm_sensitive: bool,
         budget: RunBudget,
         stats: dict[str, int],
+        duplicates: NearDuplicateIndex,
+        content_lock: asyncio.Lock,
     ) -> None:
         async with semaphore:
             await self._process_hit(
@@ -478,6 +482,8 @@ class ResearchRunner:
                 external_llm_sensitive=external_llm_sensitive,
                 budget=budget,
                 stats=stats,
+                duplicates=duplicates,
+                content_lock=content_lock,
             )
 
     async def _process_hit(
@@ -491,6 +497,8 @@ class ResearchRunner:
         external_llm_sensitive: bool,
         budget: RunBudget,
         stats: dict[str, int],
+        duplicates: NearDuplicateIndex,
+        content_lock: asyncio.Lock,
     ) -> None:
         source_id = new_id("src")
         fetched_at = utcnow()
@@ -583,6 +591,46 @@ class ResearchRunner:
             credentials_redacted += len(raw_credentials)
             raw_html = redact_text(document.raw_html, [], raw_credentials)
             raw_hash = self._blobs.put_text(raw_html)
+
+        # Near-duplicate pages (syndicated copies, print views, boilerplate-only
+        # differences) are stored as evidence with status "duplicate" but do not
+        # produce duplicate sensitive findings, remediation items or claims.
+        async with content_lock:
+            duplicate_of, duplicate_score = duplicates.check_and_reserve(text, source_id)
+        if duplicate_of is not None:
+            self._storage.add_source(
+                source_row(
+                    final_url=document.final_url,
+                    domain=registered_domain(document.final_url or hit.url),
+                    title=document.title,
+                    author=document.author,
+                    published_at=document.published_at,
+                    site_name=document.site_name,
+                    status=SourceStatus.DUPLICATE.value,
+                    error=(
+                        f"Near-duplicate of source {duplicate_of} "
+                        f"(similarity {duplicate_score:.2f}); not re-extracted."
+                    ),
+                    status_code=document.status_code,
+                    extraction_provider=document.extraction_provider,
+                    content_type=document.content_type,
+                    text_hash=text_hash,
+                    raw_hash=raw_hash,
+                    byte_size=len(stored_text.encode("utf-8")),
+                    redaction_count=redaction_count,
+                    fetched_at=fetched_at,
+                )
+            )
+            stats["sources_duplicate"] += 1
+            stats["redactions"] += redaction_count
+            stats["credentials_redacted"] += credentials_redacted
+            logger.info(
+                "Skipped claims for near-duplicate %s (duplicate of %s, similarity %.2f)",
+                hit.url,
+                duplicate_of,
+                duplicate_score,
+            )
+            return
 
         self._storage.add_source(
             source_row(
@@ -802,6 +850,7 @@ class ResearchRunner:
             "remediation_items_created": 0,
             "raw_snapshots_pruned": 0,
             "credentials_redacted": 0,
+            "sources_duplicate": 0,
         }
         hit_limit = False
         had_query_errors = False
@@ -874,6 +923,11 @@ class ResearchRunner:
         seen_canonical: set[str] = set()
         cost_limit_reached = False
         semaphore = asyncio.Semaphore(self._config.research.concurrency)
+        duplicates = NearDuplicateIndex(
+            threshold=self._config.research.near_duplicate_threshold,
+            min_chars=self._config.research.near_duplicate_min_chars,
+        )
+        content_lock = asyncio.Lock()
         set_attempt_sink = getattr(self._extractor, "set_attempt_sink", None)
         if callable(set_attempt_sink):
             set_attempt_sink(
@@ -974,6 +1028,8 @@ class ResearchRunner:
                                 external_llm_sensitive=external_llm_sensitive,
                                 budget=budget,
                                 stats=stats,
+                                duplicates=duplicates,
+                                content_lock=content_lock,
                             )
                         )
                     )
@@ -1102,6 +1158,7 @@ class ResearchRunner:
             remediation_items_created=stats["remediation_items_created"],
             raw_snapshots_pruned=stats["raw_snapshots_pruned"],
             credentials_redacted=stats["credentials_redacted"],
+            sources_duplicate=stats["sources_duplicate"],
             hit_limit=hit_limit,
             error=error_message,
         )
@@ -1139,6 +1196,7 @@ class ResearchRunner:
                 "remediation_items_created": stats["remediation_items_created"],
                 "raw_snapshots_pruned": stats["raw_snapshots_pruned"],
                 "credentials_redacted": stats["credentials_redacted"],
+                "sources_duplicate": stats["sources_duplicate"],
                 "hit_limit": hit_limit,
             },
         )

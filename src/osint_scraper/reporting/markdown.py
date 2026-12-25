@@ -75,6 +75,7 @@ def render_markdown(report: ReportData) -> str:
             "sources_blocked_robots",
             "sources_blocked_policy",
             "sources_failed",
+            "sources_duplicate",
             "sensitive_findings",
             "redactions",
             "claims_extracted",
@@ -198,6 +199,7 @@ def render_markdown(report: ReportData) -> str:
         ("sources blocked by robots.txt", coverage.sources_blocked_robots),
         ("sources blocked by policy", coverage.sources_blocked_policy),
         ("sources failed", coverage.sources_failed),
+        ("sources near-duplicates skipped", coverage.sources_duplicate),
         ("distinct extracted domains", coverage.distinct_domains),
     ):
         lines.append(f"| {cov_key} | {cov_value} |")

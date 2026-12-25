@@ -65,6 +65,8 @@ class ResearchSettings(BaseModel):
     concurrency: int = Field(default=4, ge=1, le=32)
     search_fallback: list[str] = Field(default_factory=list)
     extraction_fallback_min_chars: int = Field(default=200, ge=0, le=100_000)
+    near_duplicate_threshold: float = Field(default=0.92, ge=0, le=1)
+    near_duplicate_min_chars: int = Field(default=200, ge=0, le=1_000_000)
     retry: RetrySettings = Field(default_factory=RetrySettings)
     http: HttpSettings = Field(default_factory=HttpSettings)
     depth_presets: dict[str, DepthSettings] = Field(

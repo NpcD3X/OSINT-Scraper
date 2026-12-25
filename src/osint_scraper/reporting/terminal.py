@@ -66,6 +66,7 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             "sources_blocked_robots",
             "sources_blocked_policy",
             "sources_failed",
+            "sources_duplicate",
             "sensitive_findings",
             "redactions",
             "claims_extracted",
@@ -184,6 +185,7 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         ("blocked by robots.txt", coverage.sources_blocked_robots),
         ("blocked by policy", coverage.sources_blocked_policy),
         ("sources failed", coverage.sources_failed),
+        ("sources near-duplicates skipped", coverage.sources_duplicate),
         ("distinct extracted domains", coverage.distinct_domains),
     ):
         cov_table.add_row(escape(cov_key), str(cov_value))

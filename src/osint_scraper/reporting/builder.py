@@ -69,6 +69,7 @@ class CoverageSummary:
     sources_blocked_policy: int
     sources_failed: int
     distinct_domains: int
+    sources_duplicate: int = 0
     source_status_counts: dict[str, int] = field(default_factory=dict)
     gaps: tuple[str, ...] = ()
 
@@ -241,6 +242,7 @@ def _build_coverage(
         sources_blocked_policy=blocked_policy,
         sources_failed=failed,
         distinct_domains=len(domains),
+        sources_duplicate=status_counts[SourceStatus.DUPLICATE.value],
         source_status_counts=dict(sorted(status_counts.items())),
         gaps=tuple(gaps),
     )
