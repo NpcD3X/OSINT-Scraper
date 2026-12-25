@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Tavily search API adapter.
 
-Uses only the public HTTP API; no vendor SDK. The API key is sent in the JSON
-request body and is never logged.
+Uses only the public HTTP API; no vendor SDK. The API key is sent as an
+``Authorization: Bearer`` header (per the current Tavily API reference) and
+is never logged.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from osint_scraper.providers.base import (
 from osint_scraper.providers.errors import (
     ProviderAuthError,
     ProviderBadResponseError,
+    ProviderQuotaError,
     ProviderRateLimitedError,
     ProviderTransientError,
 )
@@ -73,9 +75,14 @@ class TavilySearchProvider:
         retry_after = parse_retry_after(response.headers.get("retry-after"))
         if status in (401, 403):
             raise ProviderAuthError(f"Tavily rejected the API key (HTTP {status}).")
-        if status == 429:
+        if status in (432, 433):
+            raise ProviderQuotaError(
+                f"Tavily key/plan usage limit exceeded (HTTP {status})."
+            )
+        if status in (429, 434):
             raise ProviderRateLimitedError(
-                "Tavily rate limit reached (HTTP 429).", retry_after=retry_after
+                f"Tavily rate limit/capacity reached (HTTP {status}).",
+                retry_after=retry_after,
             )
         if status >= 500 or status == 408:
             raise ProviderTransientError(
@@ -93,7 +100,6 @@ class TavilySearchProvider:
         options = options or {}
         search_depth = str(options.get("search_depth", "basic"))
         payload: dict[str, Any] = {
-            "api_key": self._api_key,
             "query": query,
             "max_results": max(1, min(int(max_results), 20)),
             "search_depth": search_depth,
@@ -104,7 +110,11 @@ class TavilySearchProvider:
             if key in options:
                 payload[key] = options[key]
         try:
-            response = await self._client.post(f"{self._base_url}/search", json=payload)
+            response = await self._client.post(
+                f"{self._base_url}/search",
+                json=payload,
+                headers={"Authorization": f"Bearer {self._api_key}"},
+            )
         except httpx.TimeoutException as exc:
             raise ProviderTransientError("Tavily request timed out.") from exc
         except httpx.HTTPError as exc:

@@ -133,6 +133,7 @@ async def test_tavily_search_request_and_response() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
         captured["body"] = json.loads(request.content)
         return httpx.Response(
             200,
@@ -156,9 +157,10 @@ async def test_tavily_search_request_and_response() -> None:
     finally:
         await provider.aclose()
     assert captured["url"] == "https://api.tavily.com/search"
+    assert captured["auth"] == "Bearer tvly-secret-key"
     body = captured["body"]
     assert isinstance(body, dict)
-    assert body["api_key"] == "tvly-secret-key"
+    assert "api_key" not in body
     assert body["query"] == "hello world"
     assert body["max_results"] == 2
     assert body["search_depth"] == "advanced"
@@ -176,7 +178,10 @@ async def test_tavily_search_request_and_response() -> None:
     [
         (401, ProviderAuthError),
         (403, ProviderAuthError),
+        (432, ProviderQuotaError),
+        (433, ProviderQuotaError),
         (429, ProviderRateLimitedError),
+        (434, ProviderRateLimitedError),
         (500, ProviderTransientError),
         (400, ProviderBadResponseError),
     ],

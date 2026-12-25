@@ -18,10 +18,10 @@ LLM providers are now wired into the research pipeline for **optional** claim ex
 
 - **Kind:** search. **Egress:** external API (queries and API key go to Tavily).
 - **Key:** `TAVILY_API_KEY` or `OSINT_SCRAPER_TAVILY_API_KEY`, or keyring via `providers set-key tavily`.
-- **Endpoint:** `POST https://api.tavily.com/search` with `api_key`, `query`, `max_results`, `search_depth` (`basic` by default), `include_answer: false`, `include_raw_content: false`. Extra options `topic`, `days`, `include_domains`, `exclude_domains` are forwarded if set in `providers.tavily.options`.
+- **Endpoint:** `POST https://api.tavily.com/search` with `Authorization: Bearer <key>` header and JSON body `query`, `max_results`, `search_depth` (`basic` by default), `include_answer: false`, `include_raw_content: false`. Extra options `topic`, `days`, `include_domains`, `exclude_domains` are forwarded if set in `providers.tavily.options`.
 - **Status:** if the key is missing the provider is `missing_key`; otherwise `ready`.
 - **`providers test tavily`** performs one minimal basic search and therefore may consume one Tavily credit.
-- **Errors:** HTTP 401/403 → auth, 429 → rate limit, 5xx/408 → transient, other 4xx → rejected request. Error messages never include the key.
+- **Errors:** HTTP 401/403 → auth, 432/433 → key/plan or pay-as-you-go usage limit exceeded (quota, not retried), 429/434 → rate limit or flex-tier capacity (retried), 5xx/408 → transient, other 4xx → rejected request. Error messages never include the key.
 
 ### TinySearch (TinyFish) — search
 
