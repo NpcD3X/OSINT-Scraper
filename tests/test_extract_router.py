@@ -322,6 +322,64 @@ async def test_fallback_empty_text_falls_back_to_primary_or_raises() -> None:
     await router.aclose()
 
 
+async def test_failed_fallback_attempts_are_reported_to_attempt_sink() -> None:
+    policy = RetrySettings(
+        max_attempts=2,
+        base_delay_seconds=0.0,
+        max_delay_seconds=10.0,
+        jitter=0.0,
+        circuit_failure_threshold=10,
+        circuit_cooldown_seconds=60.0,
+    )
+    attempts: list = []
+
+    async def fake_sleep(delay: float) -> None:
+        return None
+
+    primary = FakeExtractor("http", ExtractionError("no readable text"))
+    fallback = SequenceExtractor(
+        "tinyfetch",
+        [ProviderTransientError("503"), FetchFailed("TinyFetch error: timeout", status_code=504)],
+    )
+    router = HybridExtractor(
+        primary,
+        fallback,
+        policy_check=PolicyProbe(),
+        retry_policy=policy,
+        sleep=fake_sleep,
+        attempt_sink=attempts.append,
+    )
+    with pytest.raises(FetchFailed):
+        await router.extract(URL)
+    assert len(attempts) == 2
+    assert attempts[0].provider == "tinyfetch"
+    assert attempts[0].attempt == 1
+    assert "ProviderTransientError: 503" in attempts[0].error
+    assert attempts[1].attempt == 2
+    assert "FetchFailed: TinyFetch error: timeout" in attempts[1].error
+    assert all(item.url == URL and item.latency_ms >= 0 for item in attempts)
+
+    # Detaching the sink stops reporting.
+    router.set_attempt_sink(None)
+    attempts.clear()
+    single = FakeExtractor("tinyfetch", ProviderAuthError("bad key"), external_egress=True)
+    router = HybridExtractor(
+        FakeExtractor("http", ExtractionError("no text")),
+        single,
+        policy_check=PolicyProbe(),
+        attempt_sink=attempts.append,
+    )
+    with pytest.raises(FetchFailed):
+        await router.extract(URL)
+    assert len(attempts) == 1
+    assert "ProviderAuthError: bad key" in attempts[0].error
+    router.set_attempt_sink(None)
+    with pytest.raises(FetchFailed):
+        await router.extract(URL)
+    assert len(attempts) == 1
+    await router.aclose()
+
+
 async def test_without_fallback_primary_behaviour_is_unchanged() -> None:
     long_doc = _doc("http", "x" * 500)
     router = HybridExtractor(FakeExtractor("http", long_doc))

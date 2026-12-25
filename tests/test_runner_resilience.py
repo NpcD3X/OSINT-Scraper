@@ -526,6 +526,131 @@ async def test_tinyfetch_extraction_is_logged_and_costed(
     assert call.cost_usd == pytest.approx(0.25)
 
 
+class _ShortPrimaryExtractor:
+    info = ProviderInfo(
+        name="http",
+        kind=ProviderKind.EXTRACTION,
+        title="Direct HTTP",
+        description="test",
+        requires_api_key=False,
+        external_egress=False,
+    )
+
+    async def extract(self, url: str) -> ExtractedDocument:
+        return ExtractedDocument(
+            url=url,
+            final_url=url,
+            title="Short page",
+            author=None,
+            published_at=None,
+            site_name=None,
+            description=None,
+            text="too short to use",
+            content_type="text/html",
+            status_code=200,
+            extraction_provider="http",
+            raw_html=None,
+        )
+
+    async def health_check(self) -> ProviderHealth:
+        return ProviderHealth(ok=True, message="ok")
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _FailingFallbackExtractor:
+    info = ProviderInfo(
+        name="tinyfetch",
+        kind=ProviderKind.EXTRACTION,
+        title="TinyFetch",
+        description="test",
+        requires_api_key=False,
+        external_egress=True,
+    )
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def extract(self, url: str) -> ExtractedDocument:
+        self.calls += 1
+        raise ProviderTransientError("TinyFish server error (HTTP 503).")
+
+    async def health_check(self) -> ProviderHealth:
+        return ProviderHealth(ok=True, message="ok")
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_failed_tinyfetch_attempts_are_logged_and_warned_before_run(
+    storage: Storage, blobs: BlobStore
+) -> None:
+    from osint_scraper.providers.extract.router import HybridExtractor
+
+    config = _config()
+    config.research.retry.max_attempts = 2
+    config.providers["mock"] = ProviderSettings(
+        enabled=True, pricing=ProviderPricing(per_call_usd=0.0)
+    )
+    config.budget.per_run_usd = 1.0
+    fallback = _FailingFallbackExtractor()
+    extractor = HybridExtractor(
+        _ShortPrimaryExtractor(),
+        fallback,
+        min_chars=200,
+        retry_policy=config.research.retry,
+        sleep=lambda delay: asyncio.sleep(0),
+    )
+    search = MockSearchProvider(
+        responder=lambda query, max_results: (
+            [SearchHit(title="Page", url="https://example.com/a")]
+            if query == '"Alice Example"'
+            else []
+        )
+    )
+    summary = await _runner(storage, blobs, config, search, extractor=extractor).run(
+        _request()
+    )
+
+    # The short but usable primary document is kept when the fallback fails.
+    assert summary.sources_extracted == 1
+    assert fallback.calls == 2
+    assert any(
+        "pricing is not set for extraction provider 'tinyfetch'" in warning
+        for warning in summary.cost_warnings
+    )
+    calls = storage.list_provider_calls(summary.session_id)
+    failed = [c for c in calls if c.kind == "extraction" and c.status == "failed"]
+    assert len(failed) == 2
+    assert all(c.provider == "tinyfetch" for c in failed)
+    assert all(c.cost_usd is None for c in failed)
+    assert failed[0].error is not None and "attempt 1" in failed[0].error
+    assert failed[1].error is not None and "attempt 2" in failed[1].error
+    assert all(c.latency_ms is not None and c.latency_ms >= 0 for c in failed)
+
+    # With explicit zero pricing for the free allowance the warning goes away.
+    config2 = _config()
+    config2.research.retry.max_attempts = 1
+    config2.providers["mock"] = ProviderSettings(
+        enabled=True, pricing=ProviderPricing(per_call_usd=0.0)
+    )
+    config2.providers["tinyfetch"] = ProviderSettings(
+        enabled=True, pricing=ProviderPricing(per_call_usd=0.0)
+    )
+    config2.budget.per_run_usd = 1.0
+    extractor2 = HybridExtractor(
+        _ShortPrimaryExtractor(),
+        _FailingFallbackExtractor(),
+        min_chars=200,
+        retry_policy=config2.research.retry,
+    )
+    summary2 = await _runner(storage, blobs, config2, search, extractor=extractor2).run(
+        _request()
+    )
+    assert summary2.cost_warnings == ()
+
+
 async def test_llm_cost_cap_skips_further_llm_calls(
     storage: Storage, blobs: BlobStore
 ) -> None:

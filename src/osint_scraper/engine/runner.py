@@ -14,7 +14,13 @@ from typing import Any, TypeVar
 
 from osint_scraper.config.settings import AppConfig, ProviderPricing
 from osint_scraper.content.canonical import canonicalize_url, registered_domain
-from osint_scraper.content.detectors.pii import Detection, detect_pii, redact_detections
+from osint_scraper.content.detectors.pii import (
+    Detection,
+    detect_credentials,
+    detect_pii,
+    overlapping_credential_spans,
+    redact_text,
+)
 from osint_scraper.content.extract import ExtractionError
 from osint_scraper.content.fetcher import FetchBlocked, FetchFailed, FetchUnsupported
 from osint_scraper.costs import compute_call_cost, pricing_configured
@@ -76,6 +82,7 @@ from osint_scraper.storage.models import (
     SourceRow,
 )
 from osint_scraper.storage.repository import Storage
+from osint_scraper.storage.retention import prune_expired_raw_snapshots
 from osint_scraper.verification.assessment import assess_claim_statuses
 
 logger = logging.getLogger("osint_scraper.engine")
@@ -115,6 +122,8 @@ class RunSummary:
     corroborated_claims: int = 0
     conflicting_claims: int = 0
     remediation_items_created: int = 0
+    raw_snapshots_pruned: int = 0
+    credentials_redacted: int = 0
     hit_limit: bool = False
     error: str | None = None
 
@@ -552,13 +561,17 @@ class ResearchRunner:
             return
 
         text = document.text
-        detections = detect_pii(text)
+        credential_spans = detect_credentials(text)
+        detections = overlapping_credential_spans(detect_pii(text), credential_spans)
+        # PII stays raw only in full scope; credential-like spans are always
+        # redacted before storage and their values are never kept.
         if scope is SensitiveScope.FULL:
-            stored_text = text
-            redaction_count = 0
+            stored_text = redact_text(text, [], credential_spans)
+            redaction_count = len(credential_spans)
         else:
-            stored_text = redact_detections(text, detections)
-            redaction_count = len(detections)
+            stored_text = redact_text(text, detections, credential_spans)
+            redaction_count = len(detections) + len(credential_spans)
+        credentials_redacted = len(credential_spans)
 
         text_hash = self._blobs.put_text(stored_text)
         raw_hash: str | None = None
@@ -566,7 +579,10 @@ class ResearchRunner:
             may_store_raw_snapshot(scope, self._config.reporting.include_raw_snapshots)
             and document.raw_html is not None
         ):
-            raw_hash = self._blobs.put_text(document.raw_html)
+            raw_credentials = detect_credentials(document.raw_html)
+            credentials_redacted += len(raw_credentials)
+            raw_html = redact_text(document.raw_html, [], raw_credentials)
+            raw_hash = self._blobs.put_text(raw_html)
 
         self._storage.add_source(
             source_row(
@@ -589,6 +605,7 @@ class ResearchRunner:
         )
         stats["sources_extracted"] += 1
         stats["redactions"] += redaction_count
+        stats["credentials_redacted"] += credentials_redacted
 
         if document.extraction_provider == "tinyfetch":
             metadata = document.provider_metadata or {}
@@ -665,6 +682,17 @@ class ResearchRunner:
         )
 
     # -- run lifecycle ----------------------------------------------------------------
+    def _extraction_provider_names(self) -> list[str]:
+        """Providers that may be called during extraction in this run."""
+        names: list[str] = []
+        info_name = self._extractor.info.name
+        if info_name == "tinyfetch":
+            names.append(info_name)
+        fallback_name = getattr(self._extractor, "fallback_provider_name", None)
+        if isinstance(fallback_name, str) and fallback_name not in names:
+            names.append(fallback_name)
+        return names
+
     def _effective_cost_cap(self) -> tuple[float | None, list[str]]:
         per_run = self._config.budget.per_run_usd
         monthly = self._config.budget.monthly_usd
@@ -693,6 +721,19 @@ class ResearchRunner:
                         f"provider '{name}'; its calls are recorded as cost-unknown and "
                         "cannot be stopped by the cap."
                     )
+            for name in self._extraction_provider_names():
+                if not pricing_configured(self._pricing(name), ProviderKind.EXTRACTION):
+                    warning = (
+                        f"Cost cap is configured but pricing is not set for extraction "
+                        f"provider '{name}'; its calls are recorded as cost-unknown and "
+                        "cannot be stopped by the cap."
+                    )
+                    if name == "tinyfetch":
+                        warning += (
+                            " If you are on TinyFish's free allowance, set "
+                            "[providers.tinyfetch.pricing] per_call_usd = 0.0."
+                        )
+                    warnings.append(warning)
             if self._llm_provider is not None:
                 llm_name = self._llm_provider.info.name
                 if not pricing_configured(self._pricing(llm_name), ProviderKind.LLM):
@@ -702,6 +743,17 @@ class ResearchRunner:
                         "be stopped by the cap."
                     )
         return effective, warnings
+
+    def _record_fallback_failure(self, attempt: Any, *, session_id: str) -> None:
+        """Log one failed fallback-extraction attempt as a provider_calls row."""
+        self._log_call(
+            session_id=session_id,
+            provider=attempt.provider,
+            kind=ProviderKind.EXTRACTION,
+            status="failed",
+            latency_ms=attempt.latency_ms,
+            error=f"attempt {attempt.attempt}: {attempt.error}",
+        )
 
     async def run(self, request: SessionRequest) -> RunSummary:
         scope = resolve_sensitive_scope(
@@ -748,6 +800,8 @@ class ResearchRunner:
             "corroborated_claims": 0,
             "conflicting_claims": 0,
             "remediation_items_created": 0,
+            "raw_snapshots_pruned": 0,
+            "credentials_redacted": 0,
         }
         hit_limit = False
         had_query_errors = False
@@ -820,6 +874,11 @@ class ResearchRunner:
         seen_canonical: set[str] = set()
         cost_limit_reached = False
         semaphore = asyncio.Semaphore(self._config.research.concurrency)
+        set_attempt_sink = getattr(self._extractor, "set_attempt_sink", None)
+        if callable(set_attempt_sink):
+            set_attempt_sink(
+                partial(self._record_fallback_failure, session_id=session_id)
+            )
         try:
             for planned_query in planned:
                 if budget.cost_cap_reached:
@@ -970,6 +1029,24 @@ class ResearchRunner:
                 created_items = generate_remediation_items(self._storage, session_id)
                 stats["remediation_items_created"] = len(created_items)
 
+            # Retention: drop raw-snapshot blobs past reporting.snapshot_ttl_days.
+            prune_result = prune_expired_raw_snapshots(
+                self._storage,
+                self._blobs,
+                self._config.reporting.snapshot_ttl_days,
+            )
+            stats["raw_snapshots_pruned"] = prune_result.removed_blobs
+            if stats["credentials_redacted"] > 0:
+                # Content-free audit note: only the count is recorded, never values.
+                self._storage.add_audit_event(
+                    "credentials_redacted",
+                    session_id=session_id,
+                    details={
+                        "spans_redacted": stats["credentials_redacted"],
+                        "values_stored": False,
+                    },
+                )
+
             cost_limit_reached = cost_limit_reached or budget.cost_cap_reached
             if status is SessionStatus.COMPLETED and (hit_limit or had_query_errors):
                 status = SessionStatus.PARTIAL
@@ -989,6 +1066,9 @@ class ResearchRunner:
                 details={"error_type": type(exc).__name__},
             )
             raise
+        finally:
+            if callable(set_attempt_sink):
+                set_attempt_sink(None)
 
         finished_at = utcnow()
         summary = RunSummary(
@@ -1020,6 +1100,8 @@ class ResearchRunner:
             corroborated_claims=stats["corroborated_claims"],
             conflicting_claims=stats["conflicting_claims"],
             remediation_items_created=stats["remediation_items_created"],
+            raw_snapshots_pruned=stats["raw_snapshots_pruned"],
+            credentials_redacted=stats["credentials_redacted"],
             hit_limit=hit_limit,
             error=error_message,
         )
@@ -1055,6 +1137,8 @@ class ResearchRunner:
                 "corroborated_claims": stats["corroborated_claims"],
                 "conflicting_claims": stats["conflicting_claims"],
                 "remediation_items_created": stats["remediation_items_created"],
+                "raw_snapshots_pruned": stats["raw_snapshots_pruned"],
+                "credentials_redacted": stats["credentials_redacted"],
                 "hit_limit": hit_limit,
             },
         )

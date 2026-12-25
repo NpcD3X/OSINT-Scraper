@@ -22,7 +22,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from osint_scraper.config.settings import RetrySettings
 from osint_scraper.content.extract import ExtractionError
@@ -50,6 +52,24 @@ from osint_scraper.providers.resilience import CircuitBreaker, compute_backoff_d
 logger = logging.getLogger("osint_scraper.extraction")
 
 
+@dataclass(frozen=True)
+class FallbackAttempt:
+    """One failed attempt against the fallback extraction provider.
+
+    Successful fallback results are reported by the engine from the returned
+    ``ExtractedDocument``; only failures need this side channel.
+    """
+
+    provider: str
+    url: str
+    attempt: int
+    latency_ms: int
+    error: str
+
+
+AttemptSink = Callable[[FallbackAttempt], None]
+
+
 class HybridExtractor:
     """Direct extraction with an optional policy-checked fallback extractor."""
 
@@ -63,6 +83,7 @@ class HybridExtractor:
         retry_policy: RetrySettings | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         rng: Callable[[], float] | None = None,
+        attempt_sink: AttemptSink | None = None,
     ) -> None:
         self._primary = primary
         self._fallback = fallback
@@ -71,6 +92,7 @@ class HybridExtractor:
         self._retry_policy = retry_policy
         self._sleep = sleep if sleep is not None else asyncio.sleep
         self._rng = rng if rng is not None else random.random
+        self._attempt_sink = attempt_sink
         self._breaker: CircuitBreaker | None = None
         if fallback is not None and retry_policy is not None:
             self._breaker = CircuitBreaker(
@@ -89,6 +111,34 @@ class HybridExtractor:
             requires_api_key=False,
             external_egress=fallback_egress,
         )
+
+    @property
+    def fallback_provider_name(self) -> str | None:
+        """Name of the configured fallback provider, if any."""
+        return self._fallback.info.name if self._fallback is not None else None
+
+    def set_attempt_sink(self, sink: AttemptSink | None) -> None:
+        """Bind (or clear) a per-run observer for failed fallback attempts."""
+        self._attempt_sink = sink
+
+    def _report_failure(
+        self, url: str, attempt: int, latency_ms: int, exc: BaseException
+    ) -> None:
+        sink = self._attempt_sink
+        if sink is None or self._fallback is None:
+            return
+        try:
+            sink(
+                FallbackAttempt(
+                    provider=self._fallback.info.name,
+                    url=url,
+                    attempt=attempt,
+                    latency_ms=latency_ms,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            )
+        except Exception:  # pragma: no cover - observer errors must not break extraction
+            logger.exception("Fallback attempt observer failed")
 
     async def extract(self, url: str) -> ExtractedDocument:
         primary_doc: ExtractedDocument | None = None
@@ -144,7 +194,13 @@ class HybridExtractor:
         assert self._fallback is not None
         policy = self._retry_policy
         if policy is None or policy.max_attempts <= 1:
-            return await self._fallback.extract(url)
+            started = time.monotonic()
+            try:
+                return await self._fallback.extract(url)
+            except Exception as exc:
+                latency_ms = int((time.monotonic() - started) * 1000)
+                self._report_failure(url, 1, latency_ms, exc)
+                raise
         breaker = self._breaker
         attempts = 0
         while True:
@@ -153,14 +209,18 @@ class HybridExtractor:
                     f"Circuit breaker open for {self._fallback.info.name}."
                 )
             attempts += 1
+            started = time.monotonic()
             try:
                 document = await self._fallback.extract(url)
             except (ProviderTransientError, ProviderRateLimitedError) as exc:
+                latency_ms = int((time.monotonic() - started) * 1000)
+                self._report_failure(url, attempts, latency_ms, exc)
                 if breaker is not None:
                     breaker.record_failure()
                 if breaker is not None and breaker.is_open:
                     raise ProviderCircuitOpenError(
-                        f"Circuit breaker opened for {self._fallback.info.name}."
+                        f"Circuit breaker opened for {self._fallback.info.name} "
+                        f"after {attempts} failed attempt(s)."
                     ) from exc
                 if attempts >= policy.max_attempts:
                     raise
@@ -179,6 +239,11 @@ class HybridExtractor:
                     exc,
                 )
                 await self._sleep(delay)
+            except Exception as exc:
+                # Non-retryable provider/fetch errors are final for this attempt.
+                latency_ms = int((time.monotonic() - started) * 1000)
+                self._report_failure(url, attempts, latency_ms, exc)
+                raise
             else:
                 if breaker is not None:
                     breaker.record_success()

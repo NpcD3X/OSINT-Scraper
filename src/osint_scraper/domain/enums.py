@@ -114,6 +114,9 @@ class MatchLevel(StrEnum):
 class PiiCategory(StrEnum):
     PERSONAL_EMAIL = "personal_email"
     PHONE = "phone"
+    POSTAL_ADDRESS = "postal_address"
+    DATE_OF_BIRTH = "date_of_birth"
+    NATIONAL_ID = "national_id"
 
 
 class ProviderKind(StrEnum):

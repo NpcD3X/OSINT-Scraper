@@ -92,6 +92,8 @@ def render_markdown(report: ReportData) -> str:
             "corroborated_claims",
             "conflicting_claims",
             "remediation_items_created",
+            "raw_snapshots_pruned",
+            "credentials_redacted",
             "hit_limit",
         ):
             if key in summary and summary[key] is not None:
@@ -262,6 +264,12 @@ def render_markdown(report: ReportData) -> str:
         "stored page text. Verification proves the quote exists, not that the claim is "
         "true or complete; treat claims as machine-extracted leads."
     )
+    if summary.get("credentials_redacted"):
+        lines.append(
+            f"- Credential-like content was detected and redacted before storage "
+            f"({_cell(summary['credentials_redacted'])} span(s)). Credential values are "
+            "never stored in findings, reports or archives."
+        )
     for warning in summary.get("cost_warnings", []) or []:
         lines.append(f"- **Cost warning:** {_cell(warning)}")
     lines.append("")

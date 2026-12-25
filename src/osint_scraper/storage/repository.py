@@ -265,6 +265,25 @@ class Storage:
                     hashes.add(raw_hash)
             return hashes
 
+    def list_sources_with_raw_snapshot(self) -> list[SourceRow]:
+        """Return all sources that still reference a raw HTML snapshot blob."""
+        with self.database.session() as session:
+            stmt = (
+                select(SourceRow)
+                .where(SourceRow.raw_hash.is_not(None))
+                .order_by(SourceRow.created_at, SourceRow.id)
+            )
+            return list(session.scalars(stmt))
+
+    def clear_raw_hash(self, source_id: str) -> bool:
+        """Remove the raw-snapshot reference from a source; True if it changed."""
+        with self.database.session() as session:
+            row = session.get(SourceRow, source_id)
+            if row is None or row.raw_hash is None:
+                return False
+            row.raw_hash = None
+            return True
+
     def referenced_hashes(self) -> set[str]:
         """Return every blob digest referenced by any source in the database."""
         with self.database.session() as session:

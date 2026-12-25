@@ -83,11 +83,19 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             "corroborated_claims",
             "conflicting_claims",
             "remediation_items_created",
+            "raw_snapshots_pruned",
+            "credentials_redacted",
             "hit_limit",
         ):
             if key in summary and summary[key] is not None:
                 summary_table.add_row(escape(key.replace("_", " ")), escape(str(summary[key])))
         console.print(summary_table)
+        if summary.get("credentials_redacted"):
+            console.print(
+                f"[dim]Credential-like spans redacted before storage: "
+                f"{escape(str(summary['credentials_redacted']))} (values are never stored)."
+                f"[/dim]"
+            )
         for warning in summary.get("cost_warnings", []) or []:
             console.print(f"[yellow]Cost warning:[/yellow] {escape(str(warning))}")
 

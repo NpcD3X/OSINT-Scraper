@@ -932,3 +932,126 @@ def test_research_interactive_external_llm_asks_sensitive_egress_consent(
     assert consent.external_llm_sensitive is True
     assert len(fake_llm.calls) == 1
     assert "alice@example.com" in fake_llm.calls[0]["messages"][1].content
+
+
+def test_sessions_archive_verify_and_prune_snapshots_cli(
+    cli_env: AppPaths, tmp_path: Path
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from osint_scraper.domain.enums import (
+        Depth,
+        ResearchPurpose,
+        SensitiveScope,
+        SessionStatus,
+        SourceStatus,
+        SubjectRelationship,
+        TargetKind,
+    )
+    from osint_scraper.storage.blobs import BlobStore
+    from osint_scraper.storage.models import SessionRow, SourceRow
+
+    blobs = BlobStore(cli_env.blobs_dir)
+    storage = _db(cli_env)
+    now = datetime.now(UTC)
+    old_raw = blobs.put_text("<html><body>old raw snapshot</body></html>")
+    old_text = blobs.put_text("Alice Example works at Example Corp.")
+    storage.add_session(
+        SessionRow(
+            id="ses_cli_archive",
+            target_kind=TargetKind.PERSON.value,
+            target_value="Alice Example",
+            purpose=ResearchPurpose.PERSONAL_AUDIT.value,
+            relationship=SubjectRelationship.SELF.value,
+            depth=Depth.QUICK.value,
+            sensitive_consent=False,
+            sensitive_scope=SensitiveScope.FULL.value,
+            jurisdiction="GDPR",
+            status=SessionStatus.COMPLETED.value,
+            summary={"queries_run": 1},
+        )
+    )
+    storage.add_source(
+        SourceRow(
+            id="src_cli_archive",
+            session_id="ses_cli_archive",
+            url="https://example.com/alice",
+            canonical_url="https://example.com/alice",
+            domain="example.com",
+            status=SourceStatus.EXTRACTED.value,
+            text_hash=old_text,
+            raw_hash=old_raw,
+            fetched_at=now - timedelta(days=60),
+        )
+    )
+    storage.database.close()
+
+    archive_path = tmp_path / "out" / "archive.zip"
+    result = runner.invoke(
+        app,
+        ["sessions", "archive", "ses_cli_archive", "-o", str(archive_path)],
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert archive_path.is_file()
+    assert stat.S_IMODE(archive_path.stat().st_mode) == 0o600
+    # Full-scope evidence is omitted from a default archive.
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(archive_path.read_bytes())) as archive:
+        assert set(archive.namelist()) == {"manifest.json", "report.json", "report.md"}
+
+    result = runner.invoke(app, ["sessions", "verify-archive", str(archive_path)])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Archive verified" in text
+
+    tampered = tmp_path / "tampered.zip"
+    tampered.write_bytes(archive_path.read_bytes()[:40])
+    result = runner.invoke(app, ["sessions", "verify-archive", str(tampered)])
+    assert result.exit_code == 1
+    assert "Verification error" in _output(result)
+
+    result = runner.invoke(app, ["sessions", "verify-archive", str(tmp_path / "nope.zip")])
+    assert result.exit_code == 1
+    assert "Could not read archive" in _output(result)
+
+    # Full-scope archive with explicit consent includes both evidence blobs.
+    include_path = tmp_path / "full.zip"
+    result = runner.invoke(
+        app,
+        ["sessions", "archive", "ses_cli_archive", "-o", str(include_path), "--include-sensitive"],
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    with zipfile.ZipFile(io.BytesIO(include_path.read_bytes())) as archive:
+        assert f"evidence/{old_raw}.txt.gz" in archive.namelist()
+        assert f"evidence/{old_text}.txt.gz" in archive.namelist()
+    assert runner.invoke(app, ["sessions", "verify-archive", str(include_path)]).exit_code == 0
+
+    result = runner.invoke(app, ["sessions", "archive", "ses_missing"])
+    assert result.exit_code == 1
+    assert "No research session" in _output(result)
+
+    result = runner.invoke(app, ["sessions", "prune-snapshots", "--days", "30", "--dry-run"])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Dry run" in text and "1 source(s)" in text
+    assert blobs.exists(old_raw)  # dry run leaves the blob in place
+
+    result = runner.invoke(app, ["sessions", "prune-snapshots", "--days", "30"])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "removed 1 unreferenced blob(s)" in text
+    assert not blobs.exists(old_raw)
+    assert blobs.exists(old_text)
+    storage = _db(cli_env)
+    source = storage.get_source("src_cli_archive")
+    assert source is not None and source.raw_hash is None
+
+    result = runner.invoke(app, ["sessions", "prune-snapshots", "--days", "0"])
+    assert result.exit_code == 0
+    assert "disabled" in _output(result)
+    result = runner.invoke(app, ["sessions", "prune-snapshots", "--days", "-1"])
+    assert result.exit_code == 2

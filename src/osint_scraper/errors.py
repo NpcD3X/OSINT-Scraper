@@ -24,3 +24,7 @@ class PolicyError(OsintScraperError):
 
 class ReportError(OsintScraperError):
     """A report could not be built or rendered."""
+
+
+class ArchiveError(OsintScraperError):
+    """An evidence archive could not be built or verified."""
