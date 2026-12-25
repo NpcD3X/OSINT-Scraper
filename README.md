@@ -16,15 +16,15 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | --- | --- |
 | Guided + scripted `research` CLI | Implemented |
 | Provider management (`list`, `test`, `set-key`, `set-model`, `enable`, `disable`) | Implemented |
-| Search adapter: **Tavily** | Implemented |
-| Extraction adapter: **Direct HTTP** (policy-bound fetch + readability extraction) | Implemented |
+| Search adapters: **Tavily**, **TinySearch (TinyFish)** | Implemented |
+| Extraction adapters: **Direct HTTP** (policy-bound fetch + readability), **TinyFetch (TinyFish)** fallback | Implemented |
 | LLM adapters: **OpenRouter**, **Ollama** | Implemented |
 | Optional LLM claim extraction with strict JSON schema, exact-quote verification and external-LLM egress gating | Implemented |
 | Deterministic-only mode (no LLM required) | Implemented |
 | Query planning (deterministic families, sensitive-query gating) | Implemented |
 | Per-run budgets: queries, pages, elapsed time, soft cost caps | Implemented |
 | Retries with exponential backoff + jitter, `Retry-After`, per-provider circuit breaker | Implemented |
-| Search provider fallback chain (`research.search_fallback`) | Implemented (live chain needs more search adapters; Tavily is the only live search adapter today) |
+| Search provider fallback chain (`research.search_fallback`, e.g. Tavily → TinySearch) | Implemented |
 | Bounded concurrent page fetching (`research.concurrency`) with per-host politeness locks | Implemented |
 | Deduplication (canonical URLs) + content-addressed evidence blobs | Implemented |
 | Policy-bound fetcher: robots.txt, SSRF guard, redirect re-validation, size/content-type limits, per-host delay | Implemented |
@@ -37,9 +37,8 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Rule-based deterministic claim extraction (when no LLM provider is selected) | Implemented (conservative sentence patterns) |
 | Deterministic identity-link proposals + CLI review queue (confirm/reject, audit trail, never auto-merged) | Implemented |
 | Source reliability tiers, cross-source claim corroboration, contradiction detection | Implemented (heuristic v1) |
-| TinyFish extraction adapter | Planned (pending verification of current API) |
+| Remediation register, removal guidance, request drafts, status tracker and recheck | Implemented (draft-only; `verified_removed` only via recheck) |
 | Evidence archive ZIP, screenshot capture, raw-snapshot TTL cleanup | Planned |
-| Remediation register, request templates, status tracker | Planned (Phase 5) |
 | Optional Playwright browser extractor | Planned |
 
 ## Installation
@@ -185,7 +184,8 @@ rm -rf ~/.config/osint-scraper ~/.local/share/osint-scraper
 API keys are read from environment variables first, then the OS keyring. They are never written to `config.toml`, the database, logs or reports.
 
 ```bash
-export TAVILY_API_KEY="tvly-..."          # search (required for live research today)
+export TAVILY_API_KEY="tvly-..."          # search provider (primary)
+export TINYFISH_API_KEY="tf-..."          # optional: TinySearch + TinyFetch adapters
 export OPENROUTER_API_KEY="sk-or-..."     # optional LLM provider
 osint-scraper providers list
 ```
@@ -194,16 +194,21 @@ Store keys in the OS keyring instead:
 
 ```bash
 osint-scraper providers set-key tavily
+osint-scraper providers set-key tinysearch     # one TinyFish key serves tinysearch + tinyfetch
 osint-scraper providers set-key openrouter
 osint-scraper providers set-model openrouter "your-chosen-model"
 osint-scraper providers set-model ollama "llama3.2"
 osint-scraper providers test http
-osint-scraper providers test tavily   # runs one minimal search; may use one credit
+osint-scraper providers test tavily       # runs one minimal search; may use one credit
+osint-scraper providers test tinysearch   # one minimal TinySearch request (plan allowance)
+osint-scraper providers test tinyfetch    # one small TinyFetch request (plan allowance)
 osint-scraper providers test openrouter
 osint-scraper providers test ollama
 ```
 
-If the keyring is unavailable (common on headless Linux), use environment variables. Keyring reads time out quickly so a missing secret service never hangs the CLI. See [docs/providers.md](docs/providers.md) for endpoints, egress and costs.
+**TinySearch** is a second live search adapter. To use it as a fallback when Tavily fails, set `research.search_fallback = ["tinysearch"]` in `config.toml`. **TinyFetch** is used automatically as an extraction fallback when a TinyFish key is configured and enabled: direct HTTP still runs first, and TinyFetch is only tried when the direct fetch was policy-allowed but returned unsupported/empty/thin content (below `research.extraction_fallback_min_chars`, default 200). Robots-disallowed, private-address, HTTP-error or otherwise policy-blocked URLs are **never** sent to TinyFish.
+
+If the keyring is unavailable (common on headless Linux), use environment variables. Keyring reads time out quickly so a missing secret service never hangs the CLI. See [docs/providers.md](docs/providers.md) for endpoints, egress, fallback rules and costs.
 
 ## Run research
 
@@ -289,7 +294,7 @@ output_per_million_usd = 1.50 # example only
 ### Resilience and concurrency
 
 - **Retries:** transient/rate-limited search and LLM errors are retried up to 3 attempts (configurable via `[research.retry]`) with exponential backoff + jitter and `Retry-After` support; auth/quota/bad-response errors are not retried. Every failed attempt is logged in `provider_calls`.
-- **Circuit breaker:** after repeated retryable failures a provider's circuit opens for the run and calls fail fast; after a cooldown one half-open trial is allowed. Search falls back to providers listed in `research.search_fallback` (currently only Tavily has a live adapter).
+- **Circuit breaker:** after repeated retryable failures a provider's circuit opens for the run and calls fail fast; after a cooldown one half-open trial is allowed. Search falls back to providers listed in `research.search_fallback` (e.g. `["tinysearch"]`); TinyFetch fallback is handled separately by the extraction router (see above) and is never used to bypass policy blocks.
 - **Concurrency:** unique pages for a query are processed by up to `research.concurrency` tasks (default 4); same-host requests still wait for the per-host politeness delay. Budgets and dedupe happen before scheduling.
 
 ### Sensitive-data policy
@@ -318,6 +323,17 @@ osint-scraper sessions delete <session-id> --yes
 ```
 
 - The **Findings** section includes detector findings, verified LLM claims and rule-based deterministic claims, each with category, sensitivity, claim text, evidence quote, extraction method, verification status and source ID.
+- The **Remediation** section lists privacy-exposure tracker items (sensitive findings in full-scope sessions). Commands:
+
+```bash
+osint-scraper remediation list <session-id>
+osint-scraper remediation show <item-id>                       # details, guidance, request draft
+osint-scraper remediation status <item-id> submitted --note "sent by email, ref 42"
+osint-scraper remediation recheck <item-id>                    # refetch source URL under policy
+osint-scraper remediation generate <session-id>                # create items for older sessions
+```
+
+  Drafts are generated locally for you to edit and send yourself — the tool never sends requests automatically. `submitted` is not proof of removal: only `remediation recheck` sets `verified_removed`, and only when the source URL fetch succeeds and no longer contains the exposed value (it verifies that URL at that time, not the whole web). If the recheck cannot fetch or parse the source, the item becomes `cannot_verify`; if the value is still found, `still_public`.
 - **Verification v1:** claim findings are marked `corroborated` when the same subject/predicate/object appears on at least two independent registrable domains, `conflicting` when the same subject/predicate has different objects (listed in the **Contradictions** section), and `single_source` otherwise. Sensitive detector findings stay `directly_supported`. Source reliability tiers (`primary`, `official`, `social_or_directory`, `unclassified`) and rationales are shown per source; unclassified is explicit and no authority score is invented. These are transparent heuristics, not fact-checking.
 - **Identity section:** proposed links between sources (with score, level, signals) are shown alongside confirmed clusters. Links are **never auto-merged**; only links you confirm form clusters. Review from the CLI:
 
@@ -348,12 +364,14 @@ CLI → session + consent record → query planner (deterministic)
     → search adapter + retries/backoff/circuit breaker/fallback → canonical URL dedupe
     → bounded concurrent page workers (per-host politeness locks)
     → policy-bound fetch (robots.txt, SSRF guard, limits)
-    → readable-text extraction → sensitive detection → consent gate/redaction
+    → readable-text extraction; if policy-allowed but thin/unsupported → optional TinyFetch fallback
+    → sensitive detection → consent gate/redaction
     → SHA-256 content-addressed blob store + SQLite records
     → claims: LLM extraction (same retry/breaker) OR deterministic sentence patterns in no-LLM mode
     → exact-quote verification → findings
     → identity link proposals (never auto-confirmed) + human review queue
     → cross-source verification: single_source / corroborated / conflicting + contradictions
+    → remediation items for sensitive findings (draft + guidance + status tracker)
     → soft cost-cap checks + local call ledger throughout
     → terminal / Markdown / JSON report
 ```
@@ -362,7 +380,7 @@ CLI → session + consent record → query planner (deterministic)
 - **Claim modes:** selecting `--llm-provider` uses LLM claim extraction (with exact-quote verification). In deterministic no-LLM mode, conservative rule-based patterns extract explicit claims such as `works at`, `joined`, `founded in`, `headquartered in`, `acquired`, role-of statements and `published`. The full sentence is stored as the quote with exact offsets; sentences containing redaction markers are rejected.
 - **Identity links:** after extraction, source pairs are scored with transparent signals (`author_matches_target`, `same_author`, `same_domain`, `context_match`, `title_mention`, `target_domain_anchor`, `handle_in_urls`). Pairs reaching at least the weak threshold are stored as `proposed` links; name-only mentions are never enough. Only `identity confirm` forms clusters; `identity reject` or re-review recalculates them, and decisions are audited.
 - When a limit (including a cost cap) is reached the run ends gracefully as `partial` and the report says so.
-- Lead expansion from discovered identifiers, TinyFish/Playwright extraction, archive export and remediation are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md).
+- Lead expansion from discovered identifiers, optional Playwright extraction, archive export and extra remediation playbooks are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md). TinySearch/TinyFetch calls are not yet included in the soft cost cap/ledger (only search and LLM calls are priced).
 
 ## Data and privacy
 

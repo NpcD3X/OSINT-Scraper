@@ -22,8 +22,16 @@ config_version = 1
 enabled = true
 base_url = "https://api.tavily.com"
 
+[providers.tinysearch]
+enabled = true
+base_url = "https://api.search.tinyfish.ai"
+
 [providers.http]
 enabled = true
+
+[providers.tinyfetch]
+enabled = true
+base_url = "https://api.fetch.tinyfish.ai"
 
 [providers.openrouter]
 enabled = true
@@ -64,6 +72,9 @@ weight_title_mention = 0.1
 [research]
 concurrency = 4
 search_fallback = []
+# Only used by the TinyFetch extraction fallback (when TinyFetch is ready); set 0 to
+# fall back for every allowed direct page, or very large to effectively disable fallback.
+extraction_fallback_min_chars = 200
 
 [research.retry]
 max_attempts = 3
@@ -153,7 +164,8 @@ Signal weights are summed and capped at 1.0; the score, level and signal details
 
 - `research.depth_presets.<quick|standard|deep>` control the per-run work budget. `max_queries` and `max_pages` cap work; `max_seconds` caps elapsed wall-clock time; `max_results_per_query` caps hits taken per search query; `max_expansion_rounds` is reserved for the planned lead-expansion engine.
 - `research.concurrency` (default `4`, range 1–32) bounds how many page-extraction/claim tasks run at once. Same-host requests are still serialized by the fetcher's per-host delay lock; different hosts can be fetched in parallel.
-- `research.search_fallback` is an ordered list of extra search provider names tried when the primary search provider fails (after its own retries, or immediately for non-retryable errors/circuit-open). Today only `tavily` has a live search adapter, so a meaningful live fallback needs another search adapter; the chain is fully implemented and tested with mock providers.
+- `research.search_fallback` is an ordered list of extra search provider names tried when the primary search provider fails (after its own retries, or immediately for non-retryable errors/circuit-open). Live search adapters are `tavily` and `tinysearch`; for example `search_fallback = ["tinysearch"]` makes TinySearch the fallback when Tavily fails. The CLI builds/closes enabled fallback providers and records the successful provider on each query.
+- `research.extraction_fallback_min_chars` (default 200, range 0–100000): when a TinyFish key is configured and `providers.tinyfetch` is enabled, the extraction router uses TinyFetch as a fallback only if the direct HTTP fetch was policy-allowed and returned unsupported/empty/thin text below this many characters. Blocked robots/SSRF/policy or HTTP-error primary results never fall back. Set very high to effectively disable the fallback without removing the key; set 0 to allow fallback for every policy-allowed direct page whose primary result was short (including empty).
 - `research.retry` controls provider-call resilience (search and LLM calls):
   - `max_attempts` (default 3, 1–10): total attempts including the first. Set to 1 to disable retries.
   - `base_delay_seconds` (default 1.0) and `max_delay_seconds` (default 30.0): exponential backoff `base * 2^(attempt-1)`, capped.
@@ -202,6 +214,7 @@ How caps behave:
 - Caps are **soft at the call boundary**: once recorded known spend reaches the cap, no new search queries are scheduled and LLM extraction is skipped for remaining pages (`llm_skipped_budget`). Because pages run concurrently, calls already in flight can take recorded spend slightly above the cap.
 - If a cap is configured but pricing is missing/insufficient for a provider that will be used (for example Tavily has no `per_call_usd`/`per_unit_usd`, or OpenRouter has no rate), its calls are recorded with `cost_usd = null` and counted in `cost_unknown_calls`; the summary and report print a **cost warning** explaining that the cap cannot stop those calls. `per_call_usd = 0.0` counts as configured (used for local Ollama by default).
 - Provider pricing is not enforced by providers; it is local estimation. Always verify actual charges with your provider.
+- The ledger currently covers search (including TinySearch) and LLM calls. **TinyFetch extraction-fallback calls are not yet logged/costed or stopped by the cap**; see [providers.md](providers.md) and the roadmap.
 - `llm_skipped_budget`, `cost_usd`, `max_cost_usd`, `cost_unknown_calls`, `cost_limit_reached` and `cost_warnings` appear in the session summary (terminal, Markdown notes and JSON).
 
 ## Reporting and retention settings
@@ -216,6 +229,7 @@ How caps behave:
 | --- | --- |
 | `OSINT_SCRAPER_HOME` | Keep config and data under one directory (portable mode, tests). |
 | `TAVILY_API_KEY` / `OSINT_SCRAPER_TAVILY_API_KEY` | Tavily search API key. |
+| `TINYFISH_API_KEY` / `OSINT_SCRAPER_TINYFISH_API_KEY` | TinyFish API key shared by TinySearch (`tinysearch`) and TinyFetch (`tinyfetch`). |
 | `OPENROUTER_API_KEY` / `OSINT_SCRAPER_OPENROUTER_API_KEY` | OpenRouter API key (external LLM claim extraction). |
 | `OLLAMA_HOST` | Not read by OSINT-Scraper; configure `providers.ollama.base_url` instead (default `http://localhost:11434`). |
 | `OSINT_SCRAPER_<PROVIDER>_API_KEY` | Generic convention for future providers. |

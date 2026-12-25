@@ -77,11 +77,12 @@ A run prints the terminal report and the session ID. If a configured query/page/
 ### What a run does
 
 1. Deterministic query families are generated from the target and depth (4 queries for QUICK, 8 for STANDARD, all for DEEP). Contact-hunting queries for a person are only generated in full sensitive scope.
-2. Each query is sent to the primary search provider (Tavily) and retried on `transient`/`rate_limited` errors with exponential backoff + jitter honouring `Retry-After`, under a per-provider circuit breaker. On failure the configured `research.search_fallback` providers are tried in order (all failures, including auth/quota/circuit-open, move to the next provider). The successful provider is recorded on the query; every failed attempt is a failed `provider_calls` row with latency and error. Search cost is estimated from user-configured pricing and recorded. Search hits are canonicalised and deduplicated.
+2. Each query is sent to the primary search provider (first ready of Tavily/TinySearch by provider order) and retried on `transient`/`rate_limited` errors with exponential backoff + jitter honouring `Retry-After`, under a per-provider circuit breaker. On failure the configured `research.search_fallback` providers are tried in order (all failures, including auth/quota/circuit-open, move to the next provider), e.g. `["tinysearch"]` makes TinySearch the fallback after Tavily. The successful provider is recorded on the query; every failed attempt is a failed `provider_calls` row with latency and error. Search cost is estimated from user-configured pricing and recorded. Search hits are canonicalised and deduplicated.
 3. Up to the page budget, unique URLs are fetched under the strict policy **with bounded concurrency** (`research.concurrency`, default 4) while same-host requests remain serialized by the fetcher's per-host delay lock:
    - `robots.txt` is fetched and honoured; 401/403/5xx or an unreachable robots file disallows the fetch.
    - Hostnames must resolve only to public IP addresses; every redirect is re-validated.
    - Only `text/html`, `application/xhtml+xml` and `text/plain` are accepted; size, redirect count, timeout and per-host delay limits apply.
+   - **TinyFetch fallback (optional):** if a TinyFish key is configured (`TINYFISH_API_KEY` or keyring) and `providers.tinyfetch` is enabled, a policy-allowed direct fetch that is unsupported/empty/extraction-failed or yields fewer than `research.extraction_fallback_min_chars` (default 200) characters is retried through TinyFetch. URL validity, public DNS and robots.txt are re-checked before TinyFetch is called. Robots-disallowed/private/policy-blocked or HTTP-error primary results **never** fall back. The returned document records `extraction_provider = "tinyfetch"`; if the primary gave short usable text and TinyFetch fails, that short primary document is kept.
    - Blocked, unsupported and failed sources are recorded with their reason and appear in the report.
 4. Readable text and metadata are extracted. Email addresses and international phone numbers are detected. Unless the session has full scope, spans are replaced with `[REDACTED:<category>]` **before** the text is hashed and stored.
 5. The extracted text is stored as a gzip blob addressed by SHA-256. Raw HTML is only stored in full scope with `reporting.include_raw_snapshots = true`.
@@ -109,6 +110,27 @@ The report's **Findings** section can contain three kinds:
 - **Deterministic claims** (`extraction_method = "deterministic"`): produced when no LLM is selected, using the conservative patterns above, with confidence 0.7 and the same quote/span fields.
 
 Claim findings start as directly supported by their verified quote, then receive a cross-source verification status: `corroborated`, `single_source` or `conflicting`. Quote verification proves the quoted text exists verbatim in the source; it does not prove the claim is true, complete or representative. Corroboration across independent domains is a heuristic signal, and contradictions are surfaced not resolved. Reports state these limits; treat claims as leads.
+
+### Remediation (privacy exposures)
+
+In full-scope sessions, each sensitive detector finding automatically becomes a **remediation item** (status `identified`) with a generic removal-request draft and guidance. Non-full sessions have no sensitive findings, so no items are created. Manage them with:
+
+```bash
+osint-scraper remediation list <session-id>
+osint-scraper remediation show <item-id>                       # metadata, guidance, request draft
+osint-scraper remediation status <item-id> submitted --note "sent by email, ref 42"
+osint-scraper remediation status <item-id> acknowledged
+osint-scraper remediation recheck <item-id>
+osint-scraper remediation generate <session-id>                # create items for older sessions
+```
+
+- Manual statuses: `identified`, `draft_ready`, `submitted`, `acknowledged`, `recheck_due`, `still_public`, `cannot_verify`. Setting `submitted` records `submitted_at`; notes are optional and preserved when omitted on later updates. Every change writes a `remediation_status_changed` audit event.
+- **`verified_removed` cannot be set manually** — `remediation status` rejects it. Only `remediation recheck` can set it.
+- `remediation recheck` refetches the item's source URL with the normal strict Direct HTTP extractor (robots/SSRF/size limits, no TinyFish fallback) and checks whether the exposed value is still present:
+  - value found → `still_public` (audit `remediation_rechecked`);
+  - fetch succeeded and value not found → `verified_removed`, with a note that only this URL at this time was checked (not a guarantee of removal elsewhere);
+  - fetch blocked/failed/extraction failed → `cannot_verify` (never treated as removed).
+- Drafts never embed the raw exposed value; they contain placeholders for your identity/details and the specific information. OSINT-Scraper does not send removal requests automatically and does not claim removal merely because a request was submitted. The guidance template is generic and not legal advice. See `docs/providers.md`/README for the full lifecycle.
 
 ### Identity review
 

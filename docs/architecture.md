@@ -25,7 +25,7 @@ This document describes the design of OSINT-Scraper and the state of each part i
 │ domain/ · engine/{queries,budget,runner}.py · content/{canonical,       │
 │ extract,fetcher,detectors/pii}.py · extraction/{claims,deterministic}.py │
 │ identity/resolution.py · verification/assessment.py · privacy/policy.py │
-│ reporting/builder.py · (planned: remediation/)                          │
+│ reporting/builder.py · remediation/ · (planned: browser extractor)      │
 └───────────────┬──────────────────────────────────────┬──────────────────┘
                 │ Protocols / DTOs                     │ repository calls
 ┌───────────────▼──────────────────┐    ┌──────────────▼──────────────────┐
@@ -88,11 +88,14 @@ src/osint_scraper/
 │   ├── errors.py            typed provider errors (incl. retry_after, circuit-open)
 │   ├── resilience.py        Retry-After parser, exponential backoff+jitter, circuit breaker
 │   ├── registry.py          provider infos, status matrix, factories
-│   ├── search/{tavily,mock}.py
-│   ├── extract/http.py      DirectHttpExtractor
+│   ├── search/{tavily,tinysearch,mock}.py
+│   ├── extract/{http,tinyfish,router}.py   Direct HTTP, TinyFetch fallback, HybridExtractor
 │   └── llm/{openrouter,ollama}.py
 ├── privacy/
 │   └── policy.py            scope matrix, raw-snapshot rules
+├── remediation/
+│   ├── templates.py         request-draft + guidance templates (no raw PII)
+│   └── service.py           item generation, manual statuses, recheck lifecycle
 ├── engine/
 │   ├── queries.py           deterministic query families per target kind
 │   ├── budget.py            RunBudget (queries, pages, seconds)
@@ -133,6 +136,8 @@ ExtractionProvider (Direct HTTP) — per-page tasks
  │  per-host delay → GET (redirects revalidated and robots-checked) →
  │  content-type allowlist → size limit
  ├─ extract_page: title/meta/readable text
+ ├─ optional TinyFetch fallback (policy-allowed pages only; unsupported/empty/thin direct
+ │   result + TinyFish key ready; URL/public-DNS/robots re-checked before TinyFetch)
  └─ failure/block recorded as SourceRow status (blocked_robots, blocked_policy,
     unsupported, fetch_failed, extraction_failed) — never bypassed
  ▼
@@ -164,6 +169,7 @@ after all pages:
  │   corroborated (same object, ≥2 independent domains) / conflicting (different objects) /
  │   single_source; update finding verification_status; contradictions computed at report time
  ├─ source reliability heuristics computed at report time
+ ├─ remediation: full-scope sensitive findings → remediation items (identified, draft, guidance)
  ▼
 finish: status completed | partial (query/page/time/cost limit or query errors) | failed; audit event;
 summary (claims, llm, verification counts, identity_links_proposed, cost metrics) + budget snapshot
@@ -182,7 +188,8 @@ Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
 - **Cost ledger and caps:** before a run, the effective cap is `min(budget.per_run_usd, budget.monthly_usd - spent_this_month_UTC)` (or the single configured cap). Per-call cost is estimated from user-configured `[providers.<name>.pricing]` and stored on each successful `provider_calls` row (`cost_usd` with latency/units/token counts); monthly spend sums current-month `provider_calls.cost_usd`. Once recorded spend reaches the cap, the query loop stops and LLM extraction is skipped for remaining pages (`llm_skipped_budget`); because page tasks can overlap, in-flight calls may overshoot slightly. Calls with missing pricing record `cost_usd=null`, increment `cost_unknown_calls`; if a cap is set, the summary carries `cost_warnings`. No vendor prices are hardcoded.
 - **LLM claim extraction** (`extraction/claims.py`): optional per run (`--llm-provider` or guided selection). Per page, up to `llm.max_input_chars` characters of stored text are sent with a strict JSON schema; the page is labelled untrusted data and the model has no tools. Every returned quote must be an exact substring of the shown text; accepted claims store the quote, span, category, subject/predicate/object, clamped confidence (0–1), `extraction_method="llm"` and `verification_status="directly_supported"`. Rejected claims and LLM failures are counted. See [ADR 0004](adr/0004-llm-claim-verification.md).
 - **Deterministic claims** (`extraction/deterministic.py`): in no-LLM mode, conservative sentence patterns extract explicit claims (`works at`, `joined`, roles such as `is the CEO of`, `graduated from`, `published`; `founded in`, `headquartered in`, provides/offers/..., `acquired`, `announced`/`launched`/`released`). The whole sentence is the quote with exact stored-text spans; sentences containing `[REDACTED:` are skipped; claims are capped by `llm.max_claims_per_page`; confidence is a fixed 0.7 (pattern-based, not statistical). Patterns trade recall for precision; selecting an LLM replaces deterministic extraction for the run.
-- **Not yet implemented:** lead expansion, LLM query suggestions/identity assistance, additional live search adapters (for meaningful fallback chains), TinyFish/Playwright extraction, near-duplicate detection, archive/ZIP export, raw-snapshot retention cleanup.
+- **Extraction fallback (TinyFetch):** the CLI wraps Direct HTTP in `HybridExtractor` when `providers.tinyfetch` is ready (TinyFish key configured + enabled). TinyFetch is called only for policy-allowed URLs where the direct attempt was `FetchUnsupported`/`ExtractionError` or returned text below `research.extraction_fallback_min_chars`; it is never used after `FetchBlocked` (robots/SSRF/policy) or `FetchFailed` (HTTP/network error). URL/public-DNS/robots policy is re-checked before TinyFetch. If direct text was short but usable and TinyFetch fails, the direct document is kept. TinyFetch calls are currently not retried/logged/costed by the runner (documented limitation).
+- **Not yet implemented:** lead expansion, LLM query suggestions/identity assistance, additional live search adapters beyond Tavily/TinySearch, optional Playwright extraction, near-duplicate detection, archive/ZIP export, raw-snapshot retention cleanup, TinyFetch retry/cost logging, richer remediation playbooks/automation.
 
 ## 6. Provider integration strategy
 
@@ -190,7 +197,7 @@ Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
 - `ProviderInfo` declares `kind`, whether an API key is required, environment variable names, default base URL, whether a model is required, and whether data leaves the machine to a third-party API (`external_egress`).
 - `providers/registry.py` maps built-ins to status (`ready`, `disabled`, `missing_key`, `missing_model`) and builds adapters from non-secret config plus `SecretStore`.
 - All HTTP adapters accept an injected `httpx.AsyncBaseTransport`, which is how tests run without network access.
-- **Implemented:** Tavily search, direct HTTP extraction, OpenRouter chat completions (structured output support), Ollama chat (local) with health/status handling, mock search and in-memory fake LLM for tests. The research runner wraps search and LLM calls with retry/backoff, per-provider circuit breakers and (for search) a fallback chain from `research.search_fallback`; it invokes the selected LLM provider via `LLMClaimExtractor`; selecting none keeps the run deterministic. **Planned:** TinyFish extraction (after verifying its current API), additional search APIs, Playwright extraction extra.
+- **Implemented:** Tavily search, TinySearch (TinyFish) search, direct HTTP extraction, TinyFetch (TinyFish) extraction fallback via policy-aware `HybridExtractor`, OpenRouter chat completions (structured output support), Ollama chat (local) with health/status handling, mock search and in-memory fake LLM for tests. TinySearch and TinyFetch share the TinyFish key (`TINYFISH_API_KEY`/keyring `tinyfish`) and are implemented against the documented TinyFish APIs (verified 2026-12-25). The research runner wraps search and LLM calls with retry/backoff, per-provider circuit breakers and (for search) a fallback chain from `research.search_fallback`; it invokes the selected LLM provider via `LLMClaimExtractor`; selecting none keeps the run deterministic. **Planned:** additional search APIs, Playwright extraction extra, TinyFetch fallback retries/cost logging.
 - See [providers.md](providers.md) for details and how to add an adapter.
 
 ## 7. Sensitive-data handling
@@ -234,9 +241,10 @@ See also [ADR 0006](adr/0006-identity-review-and-verification.md).
   - `queries` — planned query text, family, status, result count, error, timestamps.
   - `sources` — URL, canonical URL, domain, title/metadata, status, HTTP status, error, extraction provider, content type, text/raw blob hashes, byte size, redaction count, fetched timestamp; unique per `(session_id, canonical_url)`.
   - `findings` — category, sensitivity, text, `evidence_quote`, span offsets, confidence, verification status (`directly_supported`/`single_source`/`corroborated`/`conflicting` for claims), `extraction_method` (`sensitive_detector`/`llm`/`deterministic`), `claim_subject`, `claim_predicate`, `claim_object` (added by migration 002).
-  - `identity_links` — session, left/right source IDs, score, level, signals JSON, status (`proposed`/`confirmed`/`rejected`), reason, created/reviewed timestamps; unique per session+source pair; cascade-deleted with session/source (migration 003; schema version 3).
+  - `identity_links` — session, left/right source IDs, score, level, signals JSON, status (`proposed`/`confirmed`/`rejected`), reason, created/reviewed timestamps; unique per session+source pair; cascade-deleted with session/source (migration 003).
+  - `remediation_items` — one per sensitive finding (unique session+finding): exposure type (`email`/`phone`/`personal_data`), source/finding IDs, status, notes, request draft, created/updated/submitted/last-checked timestamps; cascade-deleted with session/source/finding (migration 004; schema version 4).
   - `leads`, `provider_calls`, `audit_events` — `provider_calls` record each failed/retried attempt and each successful search/LLM call with latency, status, units/token counts, estimated `cost_usd` (when priced) and error; monthly budget sums current-month `cost_usd`. Leads/audit schema present for planned lead expansion and append-only audit.
-- **Migrations:** schema version 3. Migration 001 creates the initial schema; migration 002 adds claim/evidence columns to `findings` idempotently (inspects existing columns); migration 003 creates `identity_links` idempotently (no-op if the table already exists from migration 001 on fresh databases).
+- **Migrations:** schema version 4. Migration 001 creates the initial schema; migration 002 adds claim/evidence columns to `findings` idempotently (inspects existing columns); migration 003 creates `identity_links` idempotently (no-op if the table already exists from migration 001 on fresh databases); migration 004 creates `remediation_items` idempotently.
 - **Blobs:** SHA-256 of UTF-8 text as the digest, gzip-compressed, written atomically with `0600` in `0700` shard directories; reads verify the digest. Raw HTML snapshots are optional and only under full scope.
 - **Deletion:** deleting a session cascades its rows (foreign keys) and removes blobs that are no longer referenced by any source. SQLite WAL checkpoint/VACUUM and exports cleanup are manual/planned; retention TTL cleanup is not implemented.
 - **Permissions:** config, DB, logs, blobs and exports are `0600`; app dirs `0700`.
@@ -248,12 +256,19 @@ See also [ADR 0006](adr/0006-identity-review-and-verification.md).
 - **Terminal:** Rich tables for session metadata, summary metrics (including LLM/claim/cost counters), cost warnings, queries, sources with status/domain/title/URL and redaction counts, and a Findings table with category, sensitivity, claim/text, evidence quote, method and verification (sensitive values shown in full only in permitted local view).
 - **Markdown:** session table, summary, queries, sources, Findings table (with a redaction notice where applicable), notes, limitations and any cost warnings; table cells escape `|` and collapse newlines. Notes state that verified quotes prove existence, not truth.
 - **JSON:** `schema_version: "report-v1"`, tool version, generated timestamp, `include_sensitive`, session (including summary and budget snapshot), consent, queries, sources with hashes/statuses, findings with redaction flags, `evidence_quote`, `extraction_method`, claim fields, confidence and verification. Stable IDs allow downstream tooling.
-- Reports also include source reliability tiers/rationales, a **Contradictions** section, and an **Identity** section with confirmed clusters and proposed links (ID/status/level/score/signals). JSON has `sources[].reliability`, `identity` (links + clusters) and `verification.contradictions`. Summary metrics include `single_source_claims`, `corroborated_claims`, `conflicting_claims`, `identity_links_proposed`.
-- Reports state that coverage is limited to examined sources, list blocked/failed sources, and do not claim completeness. Evidence-archive ZIP manifests, remediation sections and coverage-gap statistics are planned.
+- Reports also include source reliability tiers/rationales, a **Contradictions** section, an **Identity** section with confirmed clusters and proposed links (ID/status/level/score/signals), and a **Remediation** section listing tracker items. JSON has `sources[].reliability`, `identity` (links + clusters), `verification.contradictions` and `remediation[]`. Summary metrics include `single_source_claims`, `corroborated_claims`, `conflicting_claims`, `identity_links_proposed`, `remediation_items_created`.
+- Reports state that coverage is limited to examined sources, list blocked/failed sources, and do not claim completeness. Evidence-archive ZIP manifests and coverage-gap statistics are planned.
 
-## 11. Remediation (planned, Phase 5)
+## 11. Remediation (implemented v1, Phase 5)
 
-Designed but not implemented: an exposure register derived from personal findings; status lifecycle `identified → draft_ready → submitted → acknowledged → recheck_due → verified_removed | still_public | cannot_verify`; request templates for the GDPR and other privacy laws; draft-only removal requests (no automated sending); a `recheck` command that refetches under the same policy and compares hashes. “Removed” is never inferred from submission.
+See also [ADR 0007](adr/0007-tinyfish-fallback-and-remediation.md).
+
+- Full-scope sensitive detector findings automatically become `remediation_items` (status `identified`) at the end of a run; `remediation generate <session>` backfills older sessions. Items are created idempotently (unique session+finding). Non-full sessions have no stored sensitive findings, so no items exist.
+- `remediation/templates.py` produces a generic removal-request draft with placeholders (source URL, exposure label, law reference based on the session's recorded jurisdiction — GDPR when it mentions GDPR, otherwise "applicable data-protection and privacy law") and generic guidance steps. Drafts never include the raw exposed value; nothing is sent automatically; guidance is not legal advice.
+- Manual statuses via `remediation status`: `identified`, `draft_ready`, `submitted` (sets `submitted_at`), `acknowledged`, `recheck_due`, `still_public`, `cannot_verify`; notes optional/preserved; audit event `remediation_status_changed`. `verified_removed` is rejected by manual status changes.
+- `remediation recheck <item-id>` refetches the source URL using Direct HTTP under the normal policy (robots/SSRF/limits; no TinyFish fallback) and checks whether the exposed value is present (case-insensitive for emails/text; digit-normalized for phone-like values): found → `still_public`; fetch succeeded and not found → `verified_removed` (note explicitly limits this to the source URL at that time); fetch blocked/failed → `cannot_verify`. Audit event `remediation_rechecked` records status/found; `last_checked_at` is updated.
+- Reports: Remediation section in terminal/Markdown and `remediation` array in JSON (id, finding/source IDs, exposure type, status, notes, request draft, timestamps). CLI: `remediation list|show|status|recheck|generate`.
+- Not yet implemented: automated sending (deliberately excluded), site-specific playbooks, screenshot/excerpt archiving, scheduled rechecks, broader exposure types.
 
 ## 12. Security summary
 

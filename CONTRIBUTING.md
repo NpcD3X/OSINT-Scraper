@@ -23,6 +23,8 @@ Python 3.12+ is required. Tests must not make live network requests; use `httpx.
 - **Providers:** map failures to the typed errors in `providers/errors.py`; include a `ProviderInfo` with egress disclosure; add mock-transport tests; do not describe unverified adapters as complete (update docs/roadmap status honestly).
 - **Evidence and honesty:** do not add functionality that presents LLM output or unresolved matches as established fact. LLM claims must remain quote-verified against stored text (see [ADR 0004](docs/adr/0004-llm-claim-verification.md)); never store unverified model output as a finding. New storage fields should preserve provenance (URL, spans, hashes, timestamps) where relevant.
 - **LLM egress:** keep the gating in `privacy/policy.py` authoritative. Outside full scope only redacted stored text may reach an LLM; in full scope no page text goes to an external provider without explicit session consent; local providers follow the same consent scope.
+- **Provider fallbacks:** never route a policy-blocked/failed direct fetch to TinyFetch or any fallback; keep the URL/public-DNS/robots policy check before fallback, keep TinyFetch fallback behind `HybridExtractor`, and never embed raw sensitive values in remediation drafts or automated messages.
+- **Remediation:** `verified_removed` must remain unreachable via manual status changes; only `remediation recheck` after a successful policy-bound fetch may set it, with tests proving manual rejection, fetch failure -> `cannot_verify`, and value found -> `still_public`.
 - **Dependencies:** keep the dependency set minimal; prefer one well-maintained library over several small ones. Verify that new dependencies have licences compatible with AGPL-3.0 (no GPLv2-only or proprietary code). Update `uv.lock` with `uv lock`.
 - **Docs:** update README status table and relevant docs when behaviour changes.
 
@@ -35,7 +37,7 @@ Python 3.12+ is required. Tests must not make live network requests; use `httpx.
   uv run mypy src
   uv run pytest
   ```
-- 244 tests exist at the time of writing; keep them fast and deterministic. Provider tests use mock transports or `FakeLLMProvider`; retry tests inject a fake sleep/rng (no real waiting); no live API calls or real keys.
+- 273 tests exist at the time of writing; keep them fast and deterministic. Provider tests use mock transports or `FakeLLMProvider`; retry tests inject a fake sleep/rng (no real waiting); no live API calls or real keys. TinySearch/TinyFetch tests follow the documented TinyFish API schemas; update docs/providers.md if the provider API changes.
 - Identity/verification changes must keep proposals separate from confirmed clusters (never auto-merge), keep name-only pairs below threshold, and update both report/JSON identity/verification sections and CLI review tests.
 - Cost/retry/fallback changes must be tested with scripted providers: retries only for `rate_limited`/`transient`, no retry for auth/quota/bad-response, failed attempts logged, breaker state transitions, fallbacks never bypassing the policy gate, and cost caps/warnings covered.
 

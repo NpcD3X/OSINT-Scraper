@@ -4,9 +4,11 @@ OSINT-Scraper separates three capabilities. A provider implements one of them; t
 
 | Kind | Protocol | Built-ins (v0.1.0) | Planned |
 | --- | --- | --- | --- |
-| Search | `SearchProvider.search(query, max_results, options)` | **Tavily** (live), mock (tests only) | Additional compatible web-search APIs |
-| Extraction | `ExtractionProvider.extract(url)` | **Direct HTTP** (policy-bound fetch + readability) | **TinyFish** (after verifying current API), optional Playwright extra |
+| Search | `SearchProvider.search(query, max_results, options)` | **Tavily**, **TinySearch (TinyFish)**, mock (tests only) | Additional compatible web-search APIs |
+| Extraction | `ExtractionProvider.extract(url)` | **Direct HTTP** (policy-bound fetch + readability), **TinyFetch (TinyFish)** fallback | Optional Playwright extra |
 | LLM | `LLMProvider.complete(messages, model, json_schema, temperature)` | **OpenRouter**, **Ollama** (local) | Additional compatible providers |
+
+TinySearch and TinyFetch are two separate TinyFish products sharing one TinyFish API key. Both are implemented against TinyFish's documented APIs (retrieved 2026-12-25) and tested with mocked HTTP transports; no live API call is made in the default test suite.
 
 LLM providers are now wired into the research pipeline for **optional** claim extraction. They are selected per run with `--llm-provider <name>` (or the guided LLM menu); without one, the pipeline runs deterministic-only and produces no LLM claims. Nothing is sent to an LLM unless it is selected for that run.
 
@@ -21,12 +23,31 @@ LLM providers are now wired into the research pipeline for **optional** claim ex
 - **`providers test tavily`** performs one minimal basic search and therefore may consume one Tavily credit.
 - **Errors:** HTTP 401/403 → auth, 429 → rate limit, 5xx/408 → transient, other 4xx → rejected request. Error messages never include the key.
 
+### TinySearch (TinyFish) — search
+
+- **Kind:** search. **Egress:** external API (queries and API key go to TinyFish). Free on the Hobby plan up to a daily allowance; beyond it requests return 429.
+- **Key:** `TINYFISH_API_KEY` or `OSINT_SCRAPER_TINYFISH_API_KEY`, or keyring via `providers set-key tinysearch` (also stored under the shared `tinyfish` keyring entry used by TinyFetch). `providers set-key` for either product sets the same shared key.
+- **Endpoint:** `GET https://api.search.tinyfish.ai` (override `providers.tinysearch.base_url`) with `X-API-Key` header and query params `query`; optional `providers.tinysearch.options` keys `location`, `language`, `purpose`, `domain_type`, `page`, `recency_minutes`, `after_date`, `before_date`, `pub_year_min`, `pub_year_max`, `include_domains`/`exclude_domains` (lists are joined with commas). Results are returned as title/snippet/url/date; `max_results` slices the returned list.
+- **Health check:** `providers test tinysearch` runs one minimal TinySearch request (may count toward your allowance).
+- **Errors:** HTTP 401 → auth (not retried), 402/403 → quota/billing (not retried), 429 → rate limit/allowance (retried with `Retry-After`), 408/5xx → transient (retried), other 4xx → rejected request.
+- **Fallback:** set `research.search_fallback = ["tinysearch"]` to try TinySearch after the primary search provider fails. Search calls go through the runner's retry/backoff, circuit breaker, provider-call logging and user-priced cost ledger like Tavily.
+
 ### Direct HTTP — extraction
 
 - **Kind:** extraction. **Egress:** none beyond fetching the target page itself; no API key.
 - **Behaviour:** uses `SafeFetcher` (URL validation, public-IP-only SSRF guard with redirect re-validation, robots.txt, per-host delay, content-type allowlist `text/html`, `application/xhtml+xml`, `text/plain`, max response size, timeouts, bounded redirects) followed by readability extraction with `trafilatura` and `selectolax` (lexbor) for metadata and body fallback.
 - **Output:** title, readable text, author, published date, site name, description, status code, content type, optional raw HTML. Raw HTML is only persisted under full sensitive scope when `reporting.include_raw_snapshots = true`.
 - **Blocked/failed outcomes** are recorded per source as `blocked_robots`, `blocked_policy`, `unsupported`, `fetch_failed` or `extraction_failed`. They are never retried through a less restrictive path.
+
+### TinyFetch (TinyFish) — extraction fallback
+
+- **Kind:** extraction, used only as a fallback behind Direct HTTP through `HybridExtractor`. **Egress:** external API — the target URL and TinyFish API key are sent to TinyFish, which fetches/renders the page (including JS-heavy pages and PDFs) and returns markdown. `ProviderInfo.external_egress` is `true`.
+- **Key:** `TINYFISH_API_KEY` or `OSINT_SCRAPER_TINYFISH_API_KEY`, or keyring via `providers set-key tinyfetch` (shared `tinyfish` keyring entry with TinySearch).
+- **Endpoint:** `POST https://api.fetch.tinyfish.ai` (override `providers.tinyfetch.base_url`) with `X-API-Key`, JSON `{"urls": [url], "format": "markdown"}` plus optional `per_url_timeout_ms` from `providers.tinyfetch.options.per_url_timeout_ms`; client timeout defaults to 150 s (`options.timeout_seconds`). Per-URL failures arrive inside a 200 response as `errors[]` (e.g. `page_not_found`, `timeout`, `bot_blocked`, `empty_content`) and map to a failed fetch; no error body is logged.
+- **When it is used:** only when a TinyFish key is configured and `providers.tinyfetch.enabled` is true (default), and the direct HTTP attempt (a) was allowed by URL/SSRF/robots policy AND (b) raised `FetchUnsupported`/`ExtractionError` or returned text shorter than `research.extraction_fallback_min_chars` (default 200 characters). Before calling TinyFetch the router re-checks URL validity, public DNS and robots.txt. **Robots-disallowed, private-address, policy-blocked or HTTP-error primary results never fall back.** If direct text was short but usable and TinyFetch fails, the short direct document is kept; otherwise the source is recorded as `fetch_failed`.
+- **Health check:** `providers test tinyfetch` fetches `https://example.com` (may count toward your allowance).
+- **Errors:** HTTP 401 → auth, 402/403 → quota/billing, 429 → rate limit/allowance, 408/5xx → transient, other 4xx → rejected request.
+- **Limitations (current):** TinyFetch fallback calls are not yet retried/circuit-broken by the runner, are not logged in `provider_calls`, and are not yet included in the local cost ledger or soft budget caps. Usage is tracked by TinyFish's own dashboard/allowance. Only `format=markdown` is requested (no raw HTML snapshot). TinyFetch is never invoked directly by the CLI research pipeline; Direct HTTP is always attempted first.
 
 ### OpenRouter — LLM
 
@@ -65,7 +86,7 @@ Resilience is applied by the research runner around every search and LLM provide
 - **Retry:** only `rate_limited` and `transient` errors are retried, up to `research.retry.max_attempts` (default 3). Delays use exponential backoff with jitter and honour `Retry-After` headers (seconds or HTTP-date), capped by `max_delay_seconds`. Auth, quota, bad-response, policy and circuit-open errors are never retried.
 - **Circuit breaker:** per provider, per run. After `circuit_failure_threshold` retryable failures the breaker opens; calls fail fast until `circuit_cooldown_seconds` elapse, then one half-open trial is allowed. Success closes the breaker; failure reopens it.
 - **Audit:** every failed attempt is a failed `provider_calls` row (provider, kind, latency, error). A successful call is an `ok` row with latency, units and estimated cost. Circuit-open rejections make no provider call and are recorded on the query error.
-- **Search fallback:** `research.search_fallback = ["name2", ...]` lists search providers tried when the primary fails (any `ProviderError`, including auth/quota/circuit-open). The successful provider is recorded on the query; fallbacks are built/closed by the CLI. **Only Tavily has a live search adapter today**, so a meaningful live fallback chain requires another search adapter; the chain is implemented and tested with scripted providers. LLM calls do not fall back to another LLM provider in this version.
+- **Search fallback:** `research.search_fallback = ["name2", ...]` lists search providers tried when the primary fails (any `ProviderError`, including auth/quota/circuit-open). The successful provider is recorded on the query; fallbacks are built/closed by the CLI. Live search adapters are `tavily` and `tinysearch` (e.g. `search_fallback = ["tinysearch"]`); additional adapters can plug into the same chain. LLM calls do not fall back to another LLM provider in this version.
 - **Costs:** each successful call's estimated cost is stored on `provider_calls.cost_usd` when pricing is configured; failed attempts have no cost. See [configuration.md](configuration.md#cost-ledger-and-budget-caps).
 
 ## Configuration and commands
@@ -87,15 +108,13 @@ Statuses reported by `providers list` / `doctor`: `ready`, `disabled`, `missing_
 
 Key lookup order: environment variables first (`OSINT_SCRAPER_<NAME>_API_KEY`, then a vendor-specific name such as `TAVILY_API_KEY`), then OS keyring. Environment variables override keyring values. Keyring reads use a short timeout and degrade to "no keyring key" if the secret service does not respond.
 
-## TinyFish (planned)
+## TinyFish integration notes
 
-The original brief lists TinyFish as an extraction provider "subject to available API functionality". No TinyFish adapter is implemented yet. Before adding one:
-
-1. Verify the current official API, auth scheme and response format from its documentation.
-2. Implement it under `providers/extract/tinyfish.py` with the same safety requirements: no bypass of robots.txt/policy blocks, bounded size/time, no credential logging, injected HTTP transport for tests.
-3. Route to it only as a fallback when direct extraction yields little content and the page is permitted; **never** use it to fetch a URL that direct HTTP blocked for policy reasons.
-4. Apply the same external-LLM-style egress disclosure and consent gating if page text is sent to TinyFish as a third-party service; record `external_egress = true` and document what data is sent.
-5. Add tests with mock transports and document egress/cost in this file.
+- Verified against `docs.tinyfish.ai` on 2026-12-25 (TinySearch search API and TinyFetch API). If TinyFish changes its API, update the adapters and their mock-transport tests together.
+- Both adapters use `X-API-Key`; the key is never logged. Error messages contain only HTTP status or a TinyFish per-URL error code.
+- TinyFish's docs state TinyFetch rejects private IPs/localhost/metadata endpoints; OSINT-Scraper additionally enforces its own public-IP, robots.txt and redirect policy on the direct attempt and re-checks URL/robots before fallback. The TinyFish fetch itself is performed from TinyFish's network, so OSINT-Scraper cannot re-validate TinyFish's redirect chain hop by hop; the service documents its own invalid-redirect rejection. Treat TinyFish as a trusted third-party processor for the URLs sent to it.
+- TinyFetch fallback is not a way to bypass bot blocks or HTTP errors: direct `403`/`404`/network failures never trigger it, and policy blocks are final.
+- Cost/retry observability for TinyFetch fallback is planned (see roadmap); TinySearch already runs through the standard provider wrapper.
 
 ## Adding an adapter
 
