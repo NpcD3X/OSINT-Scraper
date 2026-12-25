@@ -165,6 +165,9 @@ class TinyFishExtractor:
             metadata["language"] = result["language"]
         if data.get("request_id"):
             metadata["tinyfish_request_id"] = data["request_id"]
+        latency_ms = result.get("latency_ms")
+        if isinstance(latency_ms, (int, float)) and not isinstance(latency_ms, bool):
+            metadata["latency_ms"] = int(latency_ms)
         return ExtractedDocument(
             url=url,
             final_url=str(final_url) if isinstance(final_url, str) and final_url else url,

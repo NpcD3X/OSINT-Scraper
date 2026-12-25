@@ -453,6 +453,79 @@ async def test_cost_cap_without_pricing_warns_and_counts_unknown(
     assert "Cost warning" in output.getvalue()
 
 
+class _TinyFetchOnlyExtractor:
+    info = ProviderInfo(
+        name="tinyfetch",
+        kind=ProviderKind.EXTRACTION,
+        title="TinyFetch",
+        description="test",
+        requires_api_key=False,
+        external_egress=True,
+    )
+
+    async def extract(self, url: str) -> ExtractedDocument:
+        return ExtractedDocument(
+            url=url,
+            final_url=url,
+            title="Rendered page",
+            author=None,
+            published_at=None,
+            site_name=None,
+            description=None,
+            text="x" * 500,
+            content_type="text/markdown",
+            status_code=200,
+            extraction_provider="tinyfetch",
+            raw_html=None,
+            provider_metadata={"latency_ms": 123},
+        )
+
+    async def health_check(self) -> ProviderHealth:
+        return ProviderHealth(ok=True, message="ok")
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_tinyfetch_extraction_is_logged_and_costed(
+    storage: Storage, blobs: BlobStore
+) -> None:
+    config = _config()
+    config.providers["mock"] = ProviderSettings(
+        enabled=True, pricing=ProviderPricing(per_call_usd=0.0)
+    )
+    config.providers["tinyfetch"] = ProviderSettings(
+        enabled=True, pricing=ProviderPricing(per_call_usd=0.25)
+    )
+    search = MockSearchProvider(
+        responder=lambda query, max_results: (
+            [SearchHit(title="Page", url="https://example.com/a")]
+            if query == '"Alice Example"'
+            else []
+        )
+    )
+    runner = ResearchRunner(
+        storage=storage,
+        blobs=blobs,
+        config=config,
+        search_provider=search,
+        extraction_provider=_TinyFetchOnlyExtractor(),
+    )
+    summary = await runner.run(_request())
+    assert summary.sources_extracted == 1
+    assert summary.cost_usd == pytest.approx(0.25)
+    assert summary.cost_unknown_calls == 0
+    calls = storage.list_provider_calls(summary.session_id)
+    extraction_calls = [c for c in calls if c.kind == "extraction"]
+    assert len(extraction_calls) == 1
+    call = extraction_calls[0]
+    assert call.provider == "tinyfetch"
+    assert call.status == "ok"
+    assert call.latency_ms == 123
+    assert call.units == 1.0
+    assert call.cost_usd == pytest.approx(0.25)
+
+
 async def test_llm_cost_cap_skips_further_llm_calls(
     storage: Storage, blobs: BlobStore
 ) -> None:

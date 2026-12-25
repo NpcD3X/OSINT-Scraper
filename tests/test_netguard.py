@@ -6,6 +6,7 @@ import socket
 import pytest
 
 from osint_scraper.security.netguard import (
+    HostResolutionError,
     URLSafetyError,
     default_resolver,
     ensure_public_addresses,
@@ -97,8 +98,12 @@ async def test_resolve_and_validate_resolution_failure() -> None:
     def failing(host: str, port: int):
         raise socket.gaierror("no such host")
 
-    with pytest.raises(URLSafetyError):
+    with pytest.raises(HostResolutionError):
         await resolve_and_validate(validate_url("https://nope.example/"), resolver=failing)
+    # Still a URLSafetyError subtype for callers that treat resolution failures broadly.
+    assert issubclass(HostResolutionError, URLSafetyError)
+    with pytest.raises(HostResolutionError):
+        await resolve_and_validate(validate_url("https://nope.example/"), resolver=lambda h, p: [])
 
 
 def test_default_resolver_is_callable() -> None:

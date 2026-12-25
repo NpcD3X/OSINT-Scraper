@@ -25,6 +25,10 @@ class URLSafetyError(ValueError):
     """A URL or resolved address is unsafe or not permitted."""
 
 
+class HostResolutionError(URLSafetyError):
+    """The hostname could not be resolved (operational failure, not a policy block)."""
+
+
 @dataclass(frozen=True)
 class SafeURL:
     url: str
@@ -128,7 +132,13 @@ async def resolve_and_validate(
     try:
         infos = await asyncio.to_thread(resolver, safe_url.host, safe_url.port)
     except OSError as exc:
-        raise URLSafetyError(f"Could not resolve host {safe_url.host!r}: {exc}") from exc
+        raise HostResolutionError(
+            f"Could not resolve host {safe_url.host!r}: {exc}"
+        ) from exc
     addresses = _extract_addresses(infos)
+    if not addresses:
+        raise HostResolutionError(
+            f"Could not resolve host {safe_url.host!r}: no addresses returned"
+        )
     ensure_public_addresses(addresses)
     return addresses

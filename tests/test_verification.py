@@ -134,6 +134,40 @@ def test_claim_statuses_corroborated_conflicting_and_single_source() -> None:
     assert len(payload["objects"]) == 2  # type: ignore[arg-type]
 
 
+def test_multi_valued_event_claims_do_not_conflict() -> None:
+    sources = [_source("s1", "alpha.com"), _source("s2", "beta.org"), _source("s3", "gamma.net")]
+    findings = [
+        _claim("f1", "s1", predicate="announced", obj="layoffs in 2024", method="deterministic"),
+        _claim("f2", "s2", predicate="announced", obj="a new product", method="deterministic"),
+        _claim("f3", "s3", predicate="announced", obj="layoffs in 2024", method="deterministic"),
+        _claim("f4", "s1", predicate="works at", obj="Example Corp"),
+        _claim("f5", "s2", predicate="works at", obj="Other Org"),
+    ]
+    statuses = assess_claim_statuses(findings, sources)
+    # Same announcement on two independent domains is corroborated; the
+    # different announcement is single-source, not a contradiction.
+    assert statuses["f1"] == "corroborated"
+    assert statuses["f3"] == "corroborated"
+    assert statuses["f2"] == "single_source"
+    assert statuses["f4"] == "single_source"
+    assert statuses["f5"] == "single_source"
+    assert "conflicting" not in statuses.values()
+    assert find_contradictions(findings, sources) == []
+
+
+def test_functional_predicate_still_conflicts() -> None:
+    sources = [_source("s1", "alpha.com"), _source("s2", "beta.org")]
+    findings = [
+        _claim("f1", "s1", predicate="founded in", obj="1998"),
+        _claim("f2", "s2", predicate="founded in", obj="2005"),
+    ]
+    statuses = assess_claim_statuses(findings, sources)
+    assert statuses == {"f1": "conflicting", "f2": "conflicting"}
+    contradictions = find_contradictions(findings, sources)
+    assert len(contradictions) == 1
+    assert set(contradictions[0].objects) == {"1998", "2005"}
+
+
 def test_same_domain_duplicates_do_not_count_as_corroborated() -> None:
     sources = [_source("s1", "example.com"), _source("s2", "example.com")]
     findings = [_claim("f1", "s1"), _claim("f2", "s2")]

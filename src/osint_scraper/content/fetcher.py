@@ -29,6 +29,7 @@ from protego import Protego
 
 from osint_scraper.config.settings import HttpSettings
 from osint_scraper.security.netguard import (
+    HostResolutionError,
     Resolver,
     SafeURL,
     URLSafetyError,
@@ -223,6 +224,8 @@ class SafeFetcher:
                 raise FetchBlocked(str(exc), kind="policy") from exc
             try:
                 await resolve_and_validate(safe, self._resolver)
+            except HostResolutionError as exc:
+                raise FetchFailed(str(exc)) from exc
             except URLSafetyError as exc:
                 raise FetchBlocked(str(exc), kind="policy") from exc
             if check_robots and not await self._allowed_by_robots(safe):
@@ -305,6 +308,8 @@ class SafeFetcher:
             raise FetchBlocked(str(exc), kind="policy") from exc
         try:
             await resolve_and_validate(safe, self._resolver)
+        except HostResolutionError as exc:
+            raise FetchFailed(str(exc)) from exc
         except URLSafetyError as exc:
             raise FetchBlocked(str(exc), kind="policy") from exc
         if not await self._allowed_by_robots(safe):

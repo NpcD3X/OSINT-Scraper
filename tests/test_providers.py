@@ -44,8 +44,8 @@ def _secrets(env: dict[str, str] | None = None) -> SecretStore:
 def test_provider_infos_and_lookup() -> None:
     infos = provider_infos()
     assert [i.name for i in infos] == [
-        "tavily",
         "tinysearch",
+        "tavily",
         "http",
         "tinyfetch",
         "openrouter",

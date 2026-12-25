@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from osint_scraper.config.settings import RetrySettings
 from osint_scraper.content.extract import ExtractionError
 from osint_scraper.content.fetcher import (
     FetchBlocked,
@@ -15,7 +16,11 @@ from osint_scraper.providers.base import (
     ProviderHealth,
     ProviderInfo,
 )
-from osint_scraper.providers.errors import ProviderTransientError
+from osint_scraper.providers.errors import (
+    ProviderAuthError,
+    ProviderRateLimitedError,
+    ProviderTransientError,
+)
 from osint_scraper.providers.extract.router import HybridExtractor
 
 URL = "https://example.com/page"
@@ -172,6 +177,115 @@ async def test_fallback_failure_keeps_short_primary_document() -> None:
         assert doc is short
         assert fallback.calls == 1
         await router.aclose()
+
+
+class SequenceExtractor(FakeExtractor):
+    def __init__(self, name: str, outcomes: list, *, external_egress: bool = True) -> None:
+        super().__init__(name, outcomes[0], external_egress=external_egress)
+        self._outcomes = list(outcomes)
+
+    async def extract(self, url: str) -> ExtractedDocument:
+        self.calls += 1
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+async def test_fallback_transient_errors_are_retried_with_backoff() -> None:
+    primary = FakeExtractor("http", ExtractionError("no readable text"))
+    fallback = SequenceExtractor(
+        "tinyfetch",
+        [
+            ProviderTransientError("503", retry_after=0.2),
+            ProviderRateLimitedError("429", retry_after=1.5),
+            _doc("tinyfetch", "x" * 500),
+        ],
+    )
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    policy = RetrySettings(
+        max_attempts=3,
+        base_delay_seconds=0.5,
+        max_delay_seconds=10.0,
+        jitter=0.0,
+        circuit_failure_threshold=5,
+        circuit_cooldown_seconds=60.0,
+    )
+    router = HybridExtractor(
+        primary,
+        fallback,
+        policy_check=PolicyProbe(),
+        retry_policy=policy,
+        sleep=fake_sleep,
+        rng=lambda: 0.5,
+    )
+    doc = await router.extract(URL)
+    assert doc.extraction_provider == "tinyfetch"
+    assert fallback.calls == 3
+    assert sleeps == [pytest.approx(0.5), pytest.approx(1.5)]
+    await router.aclose()
+
+
+async def test_fallback_retry_exhaustion_and_non_retryable_errors() -> None:
+    policy = RetrySettings(
+        max_attempts=2,
+        base_delay_seconds=0.0,
+        max_delay_seconds=10.0,
+        jitter=0.0,
+        circuit_failure_threshold=10,
+        circuit_cooldown_seconds=60.0,
+    )
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    primary = FakeExtractor("http", ExtractionError("no readable text"))
+    fallback = SequenceExtractor(
+        "tinyfetch", [ProviderTransientError("503"), ProviderTransientError("503 again")]
+    )
+    router = HybridExtractor(
+        primary,
+        fallback,
+        policy_check=PolicyProbe(),
+        retry_policy=policy,
+        sleep=fake_sleep,
+    )
+    with pytest.raises(FetchFailed) as excinfo:
+        await router.extract(URL)
+    assert "Fallback provider error" in str(excinfo.value)
+    assert fallback.calls == 2
+    assert sleeps == [0.0]
+    await router.aclose()
+
+    auth_fallback = SequenceExtractor("tinyfetch", [ProviderAuthError("bad key")])
+    router = HybridExtractor(
+        FakeExtractor("http", ExtractionError("no text")),
+        auth_fallback,
+        policy_check=PolicyProbe(),
+        retry_policy=policy,
+        sleep=fake_sleep,
+    )
+    with pytest.raises(FetchFailed):
+        await router.extract(URL)
+    assert auth_fallback.calls == 1  # auth errors are not retried
+    await router.aclose()
+
+
+async def test_fallback_extraction_error_is_not_misclassified_as_fetch_failed() -> None:
+    primary = FakeExtractor(
+        "http", FetchUnsupported("unsupported content type: application/pdf")
+    )
+    fallback = FakeExtractor("tinyfetch", ExtractionError("no readable text"), external_egress=True)
+    router = HybridExtractor(primary, fallback, policy_check=PolicyProbe())
+    with pytest.raises(ExtractionError) as excinfo:
+        await router.extract(URL)
+    assert "Fallback extraction failed" in str(excinfo.value)
+    await router.aclose()
 
 
 async def test_fallback_failure_when_primary_failed_raises_fetch_failed() -> None:

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
+import socket
+
 import httpx
 import pytest
 
@@ -154,6 +156,21 @@ async def test_too_many_redirects(public_resolver) -> None:
         with pytest.raises(FetchFailed) as excinfo:
             await fetcher.fetch_page("https://example.com/start")
     assert "redirect" in str(excinfo.value).lower()
+
+
+async def test_dns_resolution_failure_is_fetch_failed_not_policy_blocked() -> None:
+    def failing_resolver(host: str, port: int):
+        raise socket.gaierror("name or service not known")
+
+    transport, calls = make_transport({})
+    async with SafeFetcher(
+        _settings(), resolver=failing_resolver, transport=transport
+    ) as fetcher:
+        with pytest.raises(FetchFailed):
+            await fetcher.fetch_page("https://does-not-exist.invalid/")
+        with pytest.raises(FetchFailed):
+            await fetcher.check_policy("https://does-not-exist.invalid/")
+    assert calls == []
 
 
 async def test_private_resolution_blocks_before_any_request(private_resolver) -> None:

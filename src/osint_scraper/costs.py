@@ -16,7 +16,7 @@ from osint_scraper.domain.enums import ProviderKind
 
 def pricing_configured(pricing: ProviderPricing, kind: ProviderKind) -> bool:
     """Whether enough pricing is configured to estimate a call of this kind."""
-    if kind is ProviderKind.SEARCH:
+    if kind in {ProviderKind.SEARCH, ProviderKind.EXTRACTION}:
         return pricing.per_call_usd is not None or pricing.per_unit_usd is not None
     if kind is ProviderKind.LLM:
         if pricing.per_call_usd is not None or pricing.per_unit_usd is not None:
@@ -37,14 +37,15 @@ def compute_call_cost(
 ) -> float | None:
     """Return estimated USD cost for one successful call, or None if unknown.
 
-    * Search: ``per_call_usd + per_unit_usd * units`` (units = returned hits).
+    * Search/Extraction: ``per_call_usd + per_unit_usd * units`` (units = returned
+      hits for search, 1 per extracted URL for extraction fallback).
     * LLM: input/output per-million token rates are used when both are set and
       prompt/completion token counts are present; otherwise ``per_unit_usd``
       applies to total tokens (units or usage["total_tokens"]); ``per_call_usd``
       is always added when set. A provider with no applicable rate is unknown.
     """
     per_call = pricing.per_call_usd
-    if kind is ProviderKind.SEARCH:
+    if kind in {ProviderKind.SEARCH, ProviderKind.EXTRACTION}:
         per_unit = pricing.per_unit_usd
         if per_call is None and per_unit is None:
             return None

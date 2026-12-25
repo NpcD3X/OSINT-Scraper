@@ -590,6 +590,29 @@ class ResearchRunner:
         stats["sources_extracted"] += 1
         stats["redactions"] += redaction_count
 
+        if document.extraction_provider == "tinyfetch":
+            metadata = document.provider_metadata or {}
+            latency_raw = metadata.get("latency_ms")
+            latency_ms = (
+                int(latency_raw)
+                if isinstance(latency_raw, (int, float))
+                and not isinstance(latency_raw, bool)
+                else None
+            )
+            extraction_cost = compute_call_cost(
+                self._pricing("tinyfetch"), ProviderKind.EXTRACTION, units=1.0
+            )
+            budget.record_cost(extraction_cost)
+            self._log_call(
+                session_id=session_id,
+                provider="tinyfetch",
+                kind=ProviderKind.EXTRACTION,
+                status="ok",
+                latency_ms=latency_ms,
+                units=1.0,
+                cost_usd=extraction_cost,
+            )
+
         if scope is SensitiveScope.FULL:
             for detection in detections:
                 self._store_sensitive_finding(session_id, source_id, detection)

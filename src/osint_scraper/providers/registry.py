@@ -28,9 +28,13 @@ from osint_scraper.security.secrets import SecretStore
 
 def provider_infos() -> list[ProviderInfo]:
     """Publicly listed providers, in display order."""
+    # TinySearch is listed before Tavily so the default "first ready search
+    # provider" prefers TinyFish when both keys are configured (TinyFish's free
+    # allowance is much larger; Tavily can still be used explicitly or as
+    # research.search_fallback).
     return [
-        TavilySearchProvider.info,
         TinySearchProvider.info,
+        TavilySearchProvider.info,
         DirectHttpExtractor.info,
         TinyFishExtractor.info,
         OpenRouterProvider.info,

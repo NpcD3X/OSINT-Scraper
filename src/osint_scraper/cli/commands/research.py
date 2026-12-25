@@ -150,6 +150,7 @@ async def _execute(runtime: Runtime, request: SessionRequest) -> RunSummary:
                 tinyfetch,
                 policy_check=policy_check,
                 min_chars=runtime.config.research.extraction_fallback_min_chars,
+                retry_policy=runtime.config.research.retry,
             )
         else:
             extractor = primary_extractor

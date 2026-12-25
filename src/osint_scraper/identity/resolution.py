@@ -261,15 +261,23 @@ def assess_pair(
     return IdentityAssessment(score=score, level=level, signals=tuple(signals))
 
 
+# Signals that are too generic to justify identity review on their own:
+# pages on the same publisher domain that merely both mention the target name
+# are not separate candidate identities. A link needs at least one signal
+# beyond these two.
+_NON_ANCHOR_SIGNALS = frozenset({"same_domain", "title_mention"})
+
+
 def propose_identity_links(
     sources: Sequence[SourceRow],
     target: Target,
     settings: IdentitySettings,
 ) -> list[ProposedIdentityLink]:
-    """Evaluate all extracted source pairs and return weak/strong proposals.
+    """Evaluate all extracted source pairs and return useful proposals.
 
-    Name-only or below-threshold pairs produce no link. Proposals are never
-    confirmed here; the caller persists them as ``proposed`` for review.
+    Name-only, below-threshold and same-domain/title-only pairs produce no
+    link. Proposals are never confirmed here; the caller persists them as
+    ``proposed`` for review.
     """
     candidates = [
         SourceCandidate.from_source(source)
@@ -284,6 +292,11 @@ def propose_identity_links(
                 MatchLevel.STRONG_POSSIBLE,
                 MatchLevel.WEAK_POSSIBLE,
             }:
+                continue
+            if not any(
+                signal.name not in _NON_ANCHOR_SIGNALS
+                for signal in assessment.signals
+            ):
                 continue
             first, second = sorted(
                 (left.source_id, right.source_id)

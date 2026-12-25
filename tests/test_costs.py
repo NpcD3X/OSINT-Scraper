@@ -77,12 +77,23 @@ def test_llm_per_unit_and_per_call_fallbacks() -> None:
     )
 
 
-def test_unknown_kind_and_empty_pricing() -> None:
+def test_extraction_pricing_matches_search_per_call_units() -> None:
     pricing = ProviderPricing(per_call_usd=1.0)
-    assert compute_call_cost(pricing, ProviderKind.EXTRACTION) is None
+    assert compute_call_cost(pricing, ProviderKind.EXTRACTION, units=1.0) == 1.0
+    assert compute_call_cost(ProviderPricing(), ProviderKind.EXTRACTION, units=1.0) is None
+    assert (
+        compute_call_cost(
+            ProviderPricing(per_call_usd=0.1, per_unit_usd=0.2),
+            ProviderKind.EXTRACTION,
+            units=2.0,
+        )
+        == pytest.approx(0.5)
+    )
     assert pricing_configured(ProviderPricing(), ProviderKind.SEARCH) is False
     assert pricing_configured(ProviderPricing(), ProviderKind.LLM) is False
     assert pricing_configured(ProviderPricing(), ProviderKind.EXTRACTION) is False
+    assert pricing_configured(ProviderPricing(per_call_usd=0.0), ProviderKind.EXTRACTION) is True
+    assert pricing_configured(ProviderPricing(per_unit_usd=0.0), ProviderKind.EXTRACTION) is True
 
 
 def test_pricing_configured_matrix() -> None:

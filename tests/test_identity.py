@@ -234,6 +234,36 @@ def test_propose_identity_links_filters_pairs_and_sorts_ids() -> None:
     assert proposal.score == pytest.approx(0.7)
 
 
+def test_same_domain_title_only_pairs_are_not_proposed() -> None:
+    target = Target(kind=TargetKind.PERSON, value="Alice Example")
+    sources = [
+        _source("src_a", url="https://example.com/a", title="Alice Example"),
+        _source("src_b", url="https://example.com/b", title="Alice Example"),
+    ]
+    # assess_pair alone still scores same_domain + title_mention at 0.35, but
+    # publisher/title-only pairs are too generic for the review queue.
+    pair = assess_pair(
+        SourceCandidate.from_source(sources[0]),
+        SourceCandidate.from_source(sources[1]),
+        target,
+        IdentitySettings(),
+    )
+    assert pair.score == pytest.approx(0.35)
+    assert propose_identity_links(sources, target, IdentitySettings()) == []
+
+
+def test_same_domain_pair_with_target_byline_is_proposed() -> None:
+    target = Target(kind=TargetKind.PERSON, value="Alice Example")
+    sources = [
+        _source("src_a", url="https://example.com/a", title="Alice Example", author="Alice Example"),
+        _source("src_b", url="https://example.com/b", title="Alice Example", author="Alice Example"),
+    ]
+    proposals = propose_identity_links(sources, target, IdentitySettings())
+    assert len(proposals) == 1
+    assert proposals[0].level is MatchLevel.STRONG_POSSIBLE
+    assert "author_matches_target" in {signal.name for signal in proposals[0].signals}
+
+
 def test_confirmed_clusters_only_use_confirmed_links() -> None:
     sources = [_source(f"src_{i}", url=f"https://example.com/{i}") for i in range(4)]
     proposed = [_link("lnk_1", "src_0", "src_1", IdentityLinkStatus.PROPOSED.value)]

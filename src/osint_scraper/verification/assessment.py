@@ -25,6 +25,32 @@ from osint_scraper.identity.resolution import normalize_text
 from osint_scraper.storage.models import FindingRow, SourceRow
 
 _CLAIM_METHODS = frozenset({"llm", "deterministic"})
+# Actions/events/offers are not single-valued fact slots: two sources reporting
+# different announcements, publications, acquisitions, roles or offerings are
+# not contradicting each other. Conflicting different objects is only meaningful
+# for functional predicates (e.g. founded in, headquartered in, a role title).
+_MULTI_VALUED_PREDICATES = frozenset(
+    {
+        "announced",
+        "launched",
+        "released",
+        "published",
+        "acquired",
+        "bought",
+        "joined",
+        "works at",
+        "worked at",
+        "graduated from",
+        "studied at",
+        "provides",
+        "offers",
+        "develops",
+        "sells",
+        "builds",
+        "manufactures",
+        "holds role",
+    }
+)
 _GOV_DOMAIN_RE = re.compile(r"(^|\.)(gov|mil|europa|gouv|gc)(\.[a-z]{2,3})?$")
 _SOCIAL_OR_DIRECTORY = frozenset(
     {
@@ -136,10 +162,24 @@ def _source_domains(sources: Sequence[SourceRow]) -> dict[str, str]:
     }
 
 
+def _agreement_status(items: Sequence[FindingRow], domains: dict[str, str]) -> str:
+    independent_domains = {
+        domains.get(item.source_id or "", "") for item in items if item.source_id
+    }
+    independent_domains.discard("")
+    if len(independent_domains) >= 2:
+        return VerificationStatus.CORROBORATED.value
+    return VerificationStatus.SINGLE_SOURCE.value
+
+
 def assess_claim_statuses(
     findings: Sequence[FindingRow], sources: Sequence[SourceRow]
 ) -> dict[str, str]:
-    """Map claim finding IDs to single_source / corroborated / conflicting."""
+    """Map claim finding IDs to single_source / corroborated / conflicting.
+
+    Only functional (single-valued) predicates can conflict. Multi-valued
+    event/action predicates are assessed per distinct object instead.
+    """
     domains = _source_domains(sources)
     groups: dict[tuple[str, str], list[FindingRow]] = {}
     for finding in findings:
@@ -147,23 +187,22 @@ def assess_claim_statuses(
             groups.setdefault(_group_key(finding), []).append(finding)
 
     statuses: dict[str, str] = {}
-    for items in groups.values():
+    for (_, predicate_norm), items in groups.items():
         object_keys = {_object_key(item) for item in items}
+        if predicate_norm in _MULTI_VALUED_PREDICATES:
+            by_object: dict[str, list[FindingRow]] = {}
+            for item in items:
+                by_object.setdefault(_object_key(item), []).append(item)
+            for sub_items in by_object.values():
+                status = _agreement_status(sub_items, domains)
+                for item in sub_items:
+                    statuses[item.id] = status
+            continue
         if len(object_keys) > 1:
             for item in items:
                 statuses[item.id] = VerificationStatus.CONFLICTING.value
             continue
-        independent_domains = {
-            domains.get(item.source_id or "", "")
-            for item in items
-            if item.source_id
-        }
-        independent_domains.discard("")
-        status = (
-            VerificationStatus.CORROBORATED.value
-            if len(independent_domains) >= 2
-            else VerificationStatus.SINGLE_SOURCE.value
-        )
+        status = _agreement_status(items, domains)
         for item in items:
             statuses[item.id] = status
     return statuses
@@ -172,13 +211,15 @@ def assess_claim_statuses(
 def find_contradictions(
     findings: Sequence[FindingRow], sources: Sequence[SourceRow]
 ) -> list[Contradiction]:
-    """List claim groups whose normalised subject+predicate has multiple objects."""
+    """List functional claim groups whose normalised subject+predicate has multiple objects."""
     groups: dict[tuple[str, str], list[FindingRow]] = {}
     for finding in findings:
         if is_claim_finding(finding):
             groups.setdefault(_group_key(finding), []).append(finding)
     contradictions: list[Contradiction] = []
-    for items in groups.values():
+    for (_, predicate_norm), items in groups.items():
+        if predicate_norm in _MULTI_VALUED_PREDICATES:
+            continue
         object_keys = {_object_key(item) for item in items}
         if len(object_keys) <= 1:
             continue
