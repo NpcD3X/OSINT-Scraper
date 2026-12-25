@@ -38,6 +38,11 @@ base_url = "http://localhost:11434"
 # monthly_usd = 20.0
 # per_run_usd = 2.0
 
+[llm]
+# Only used when a run selects an LLM provider for claim extraction.
+max_input_chars = 12000
+max_claims_per_page = 25
+
 [research]
 concurrency = 4
 # max_expansion_rounds and max_results_per_query live in each depth preset.
@@ -86,12 +91,24 @@ snapshot_ttl_days = 30
 | `providers.<name>.base_url` | Override the API base URL (proxies, local servers, compatible APIs). |
 | `providers.<name>.options` | Free-form dictionary passed to an adapter. Tavily forwards `topic`, `days`, `include_domains`, `exclude_domains` and accepts `timeout_seconds`. |
 
+## LLM settings
+
+`[llm]` controls optional LLM claim extraction (`--llm-provider openrouter|ollama` or the guided LLM menu). It has no effect on deterministic-only runs.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `llm.max_input_chars` | `12000` | Maximum characters of stored page text shown to the LLM per page. Text beyond this limit is not extracted as claims. Must be between 500 and 500,000. |
+| `llm.max_claims_per_page` | `25` | Maximum verified claims kept per page; extra verified claims are rejected and counted. Must be between 1 and 200. |
+
+LLM providers additionally require `providers.<name>.model` (set with `providers set-model`). LLM calls are opt-in per run; configuring a model does not send anything to a provider until you pass `--llm-provider` or select one in the guided flow. Token usage is recorded on `provider_calls` rows when the provider reports it.
+
 ## Research settings and budgets
 
 - `research.depth_presets.<quick|standard|deep>` control the per-run budget. `max_queries` and `max_pages` cap work; `max_seconds` caps elapsed wall-clock time; `max_results_per_query` caps hits taken per search query; `max_expansion_rounds` is reserved for the planned lead-expansion engine.
 - `research.http.*` applies to every direct page fetch and to `robots.txt` requests. Lowering `max_response_bytes` protects memory; `per_host_delay_seconds` is a politeness floor (a larger `Crawl-delay` from `robots.txt` wins). `respect_robots` exists for development/tests only and is not exposed as a CLI bypass flag.
 - When a cap is reached the run ends as `partial`; whatever was collected is kept and reported.
-- `budget.monthly_usd` / `budget.per_run_usd` are optional user-configured cost ceilings. **v0.1 does not yet enforce cost caps or compute prices** — provider calls are logged but `cost_usd` is unset. Per-run query/page/time limits are enforced.
+- `budget.monthly_usd` / `budget.per_run_usd` are optional user-configured cost ceilings. **v0.1 does not yet enforce cost caps or compute prices** — provider calls are logged with latency and units/token counts where available, but `cost_usd` is unset. Per-run query/page/time limits are enforced.
+- `budget` is user-side configuration: there is no hardcoded budget; users who do not set a cost cap still get query/page/time limits per run.
 
 ## Reporting and retention settings
 
@@ -105,7 +122,8 @@ snapshot_ttl_days = 30
 | --- | --- |
 | `OSINT_SCRAPER_HOME` | Keep config and data under one directory (portable mode, tests). |
 | `TAVILY_API_KEY` / `OSINT_SCRAPER_TAVILY_API_KEY` | Tavily search API key. |
-| `OPENROUTER_API_KEY` / `OSINT_SCRAPER_OPENROUTER_API_KEY` | OpenRouter API key (LLM adapter). |
+| `OPENROUTER_API_KEY` / `OSINT_SCRAPER_OPENROUTER_API_KEY` | OpenRouter API key (external LLM claim extraction). |
+| `OLLAMA_HOST` | Not read by OSINT-Scraper; configure `providers.ollama.base_url` instead (default `http://localhost:11434`). |
 | `OSINT_SCRAPER_<PROVIDER>_API_KEY` | Generic convention for future providers. |
 
 Environment variables take precedence over keyring entries. `.env.example` lists the variables; the app does **not** auto-load `.env` files, so export them in your shell or use a process manager. Never commit real keys.

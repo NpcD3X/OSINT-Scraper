@@ -7,7 +7,7 @@ This document describes the design of OSINT-Scraper and the state of each part i
 - **Open source, local-first, Linux-first terminal tool.** Single-user CLI, single process, SQLite and a content-addressed evidence store. No server, queue daemon, telemetry or cloud dependency.
 - **Evidence-first.** Every stored source has a URL, canonical URL, fetch timestamp, content hash and extracted text. The v0.1 pipeline does not fabricate findings; later phases must tie claims to verified spans.
 - **Provider independence.** Search, extraction and LLM are three separate Protocols. Swapping Tavily for another search API touches one adapter.
-- **Deterministic core.** Query planning, budgets, fetching, extraction and reporting work without an LLM. LLM adapters exist but are not yet called by the engine.
+- **Deterministic core.** Query planning, budgets, fetching, extraction and reporting work without an LLM. LLM claim extraction is optional per run; without it no claims are produced and no provider is contacted.
 - **Strict policy by default.** Public pages only; `robots.txt` honoured; no access-control, login, CAPTCHA or paywall bypass; no breached data; no automated contact. The policy gate has no bypass flag.
 - **Explicit, session-specific consent** for sensitive discovery, recorded with purpose, relationship, jurisdiction and policy profile.
 - **AGPL-3.0.** Deliberately chosen over the MIT licence suggested in the original brief so downstream redistributions and network services cannot close the source. See [ADR 0001](adr/0001-agpl-3.0.md).
@@ -74,6 +74,8 @@ src/osint_scraper/
 │   ├── fetcher.py           SafeFetcher: robots, throttling, redirects, limits
 │   ├── extract.py           trafilatura + selectolax(lexbor) extraction
 │   └── detectors/pii.py     email + international phone detection, redaction
+├── extraction/
+│   └── claims.py            LLM claim prompt/schema, strict parser, exact-quote verifier
 ├── providers/
 │   ├── base.py              Protocols and DTOs
 │   ├── errors.py            typed provider errors
@@ -94,7 +96,7 @@ src/osint_scraper/
     └── jsonfmt.py           report-v1 JSON
 ```
 
-Planned modules (`identity/`, `verification/`, `remediation/`, browser/TinyFish extraction, claim extraction) are described in the [roadmap](roadmap.md) and are not present yet.
+Planned modules (`identity/`, `verification/`, `remediation/`, browser/TinyFish extraction, deterministic claim patterns) are described in the [roadmap](roadmap.md) and are not present yet.
 
 ## 4. Data flow (implemented slice)
 
@@ -131,8 +133,17 @@ sensitive detection on extracted text (emails, international phones)
 BlobStore.put_text(stored_text) → SHA-256 digest; SourceRow text_hash
 (raw HTML blob only if include_raw_snapshots AND full scope)
  ▼
+optional LLM claim extraction (only if a run selected --llm-provider / guided choice)
+ ├─ external provider + full scope + no external-AI consent
+ │    → skip this page for LLM, count llm_pages_skipped_egress
+ ├─ LLMClaimExtractor: strict JSON schema; page text marked untrusted data
+ ├─ parse claims → require exact quote in shown text → compute spans → dedupe
+ ├─ store verified claims as FindingRow (extraction_method="llm", quote + spans)
+ ├─ rejected claims counted; provider errors recorded, never abort the run
+ └─ ProviderCallRow kind="llm" with latency + total tokens when reported
+ ▼
 finish: status completed | partial (limit/query errors) | failed; audit event;
-summary + budget snapshot
+summary (incl. claims_extracted, claims_rejected, llm_calls, llm_errors) + budget snapshot
  ▼
 reports: build_report → terminal (local full view when full scope) /
 Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
@@ -143,8 +154,9 @@ Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
 - **Query planning** (`engine/queries.py`): deterministic query families per target kind (`identity`, `professional`, `social`, `documents`, `news`, `contact`, `corporate_registry`, `business`, `regulatory`, `media`, `publications`). QUICK returns 4 queries, STANDARD 8, DEEP all generated queries. Contact-hunting additions for a person (`email`, `phone`, `address`, `contact`) are only generated in full sensitive scope.
 - **Budgets** (`engine/budget.py`): per-run caps on queries, fetched pages and elapsed seconds, plus `max_results_per_query` and `max_expansion_rounds` carried in the config. Hitting a cap ends the run gracefully with status `partial` and `hit_limit: true`.
 - **Deduplication:** canonical URLs (lower-case scheme/host, default port removal, fragment removal, tracking parameter removal, sorted query parameters) and content-addressed blobs. Near-duplicate content detection is planned.
-- **Provider error handling:** typed errors (`auth`, `quota`, `rate_limited`, `transient`, `bad_response`, `not_configured`, `unsupported`). Auth/quota failures fail the session; other search errors mark the query failed and the session becomes `partial`. Automatic retry with backoff and circuit breaking are planned.
-- **Not yet implemented:** lead expansion, concurrent fetching (current loop is sequential), LLM query suggestions, LLM claim extraction, retry policy, provider fallback chains, cost ledger/pricing caps, raw-snapshot retention cleanup.
+- **Provider error handling:** typed errors (`auth`, `quota`, `rate_limited`, `transient`, `bad_response`, `not_configured`, `unsupported`). Auth/quota search failures fail the session; other search errors mark the query failed and the session becomes `partial`. LLM provider errors/payload errors are counted in `llm_errors` and recorded as failed `provider_calls`, but never abort a run. Automatic retry with backoff and circuit breaking are planned.
+- **LLM claim extraction** (`extraction/claims.py`): optional per run (`--llm-provider` or guided selection). Per page, up to `llm.max_input_chars` characters of stored text are sent with a strict JSON schema; the page is labelled untrusted data and the model has no tools. Every returned quote must be an exact substring of the shown text; accepted claims store the quote, span, category, subject/predicate/object, clamped confidence (0–1), `extraction_method="llm"` and `verification_status="directly_supported"`. Rejected claims and LLM failures are counted. See [ADR 0004](adr/0004-llm-claim-verification.md).
+- **Not yet implemented:** rule-based deterministic claim patterns, lead expansion, concurrent fetching (current loop is sequential), LLM query suggestions/identity assistance, retry policy, provider fallback chains, cost ledger/pricing caps, raw-snapshot retention cleanup.
 
 ## 6. Provider integration strategy
 
@@ -152,19 +164,21 @@ Markdown & JSON (sensitive redacted unless --include-sensitive on full session)
 - `ProviderInfo` declares `kind`, whether an API key is required, environment variable names, default base URL, whether a model is required, and whether data leaves the machine to a third-party API (`external_egress`).
 - `providers/registry.py` maps built-ins to status (`ready`, `disabled`, `missing_key`, `missing_model`) and builds adapters from non-secret config plus `SecretStore`.
 - All HTTP adapters accept an injected `httpx.AsyncBaseTransport`, which is how tests run without network access.
-- **Implemented:** Tavily search, direct HTTP extraction, OpenRouter chat completions (structured output support), Ollama chat (local) with health/status handling, mock search for tests. **Planned:** TinyFish extraction (after verifying its current API), additional search APIs, Playwright extraction extra. LLM adapters are not yet invoked by the research runner.
+- **Implemented:** Tavily search, direct HTTP extraction, OpenRouter chat completions (structured output support), Ollama chat (local) with health/status handling, mock search and in-memory fake LLM for tests. The research runner invokes the selected LLM provider via `LLMClaimExtractor`; selecting none keeps the run deterministic. **Planned:** TinyFish extraction (after verifying its current API), additional search APIs, Playwright extraction extra.
 - See [providers.md](providers.md) for details and how to add an adapter.
 
 ## 7. Sensitive-data handling
 
 - `privacy/policy.py` is the single source of truth for the scope matrix and raw-snapshot rule; `ResearchRunner` and `reporting/builder.py` both call it.
-- **Consent record:** `consent_records` stores `sensitive_discovery` (explicit yes/no), resolved `scope` (`none`, `professional_only`, `full`), `external_llm_sensitive` (false; reserved for future LLM integration), `jurisdiction`, `policy_profile` (`strict`), timestamp. An audit event records session start and finish.
+- **Consent record:** `consent_records` stores `sensitive_discovery` (explicit yes/no), resolved `scope` (`none`, `professional_only`, `full`), `external_llm_sensitive` (resolved from `--external-ai-sensitive-consent`/guided answer, only valid in full scope), `jurisdiction`, `policy_profile` (`strict`), timestamp. An audit event records session start and finish (including LLM provider and egress consent).
 - **Before storage:** detection always runs. Unless scope is `full`, detected spans are redacted in the text that is hashed and stored. Raw HTML is only stored when scope is `full` and `reporting.include_raw_snapshots` is true (off by default).
-- **Findings:** in full scope, each detection becomes a `FindingRow` with category `sensitive_personal`, sensitivity `restricted`, exact character span, confidence 1.0 and verification `directly_supported`. In limited/no scope no finding rows are stored; the redaction count is kept on the source row and summary.
-- **Reports:** builder forces redaction for every non-full session, even if `include_sensitive=True` is requested. Terminal local view for full scope shows the full values; Markdown/JSON exports redact unless the user explicitly passes `--include-sensitive`.
+- **Detector findings:** in full scope, each detection becomes a `FindingRow` with category `sensitive_personal`, sensitivity `restricted`, exact character span, `evidence_quote`, `extraction_method="sensitive_detector"`, confidence 1.0 and verification `directly_supported`. In limited/no scope no sensitive findings are stored; the redaction count is kept on the source row and summary.
+- **External LLM egress:** `privacy/policy.py` decides whether stored text may go to an external LLM. Outside full scope the stored text is already redacted, so the redacted text may be sent. In full scope, **every** page is skipped for external providers unless `external_llm_sensitive` consent was granted for the session (`llm_pages_skipped_egress`), because raw stored text may contain sensitive values the v0.1 detectors did not catch. Local Ollama is not blocked by this external rule. The LLM receives the same stored text that is persisted (or a prefix capped by `llm.max_input_chars`).
+- **LLM claims:** stored as `FindingRow` with category from the claim taxonomy (never `sensitive_personal`), sensitivity `public`/`professional`, `evidence_quote`, span relative to stored text, `extraction_method="llm"`, `verification_status="directly_supported"`, plus `claim_subject`, `claim_predicate`, `claim_object`, confidence clamped 0–1. Quotes must exist verbatim in the shown text; others are rejected and counted.
+- **Reports:** builder forces redaction for every non-full session, even if `include_sensitive=True` is requested. Terminal local view for full scope shows the full values; Markdown/JSON exports redact sensitive rows unless the user explicitly passes `--include-sensitive`. LLM claims are not redacted (their text/quote comes from stored/redacted text).
 - **v0.1 detectors:** email regex and international phone numbers validated by `phonenumbers`. They are deliberately conservative; addresses and names are not detected yet and will be added with the broader classification work in Phase 4.
 - **Credentials:** never collected as findings. Detection of credential-like content and dropping it with a content-free note is planned.
-- **Limitations:** the extracted-text blob for a full-scope session contains the unredacted text (by design), and the SQLite database/blobs are not encrypted at rest. See [threat-model.md](threat-model.md).
+- **Limitations:** the extracted-text blob for a full-scope session contains the unredacted text (by design); outside full scope, redaction before external LLM use depends on the v0.1 detectors, while full scope avoids that dependence by requiring explicit consent for any external LLM egress; the SQLite database/blobs are not encrypted at rest. See [threat-model.md](threat-model.md).
 
 ## 8. Identity and verification (planned, Phase 4)
 
@@ -185,8 +199,9 @@ The design is fixed even though the code is not written yet:
   - `consent_records` — per-session consent as described above.
   - `queries` — planned query text, family, status, result count, error, timestamps.
   - `sources` — URL, canonical URL, domain, title/metadata, status, HTTP status, error, extraction provider, content type, text/raw blob hashes, byte size, redaction count, fetched timestamp; unique per `(session_id, canonical_url)`.
-  - `findings` — category, sensitivity, text, span offsets, confidence, verification status.
-  - `leads`, `provider_calls`, `audit_events` — schema present for planned lead expansion, call/cost tracking and append-only audit.
+  - `findings` — category, sensitivity, text, `evidence_quote`, span offsets, confidence, verification status, `extraction_method` (`sensitive_detector`/`llm`), `claim_subject`, `claim_predicate`, `claim_object` (added by migration 002; schema version 2).
+  - `leads`, `provider_calls`, `audit_events` — provider calls record search and LLM latency, status, units/token counts and errors; leads/audit schema present for planned lead expansion and append-only audit.
+- **Migrations:** schema version 2. Migration 001 creates the initial schema; migration 002 adds claim/evidence columns to `findings` idempotently (it inspects existing columns, so fresh databases and v1 databases both upgrade).
 - **Blobs:** SHA-256 of UTF-8 text as the digest, gzip-compressed, written atomically with `0600` in `0700` shard directories; reads verify the digest. Raw HTML snapshots are optional and only under full scope.
 - **Deletion:** deleting a session cascades its rows (foreign keys) and removes blobs that are no longer referenced by any source. SQLite WAL checkpoint/VACUUM and exports cleanup are manual/planned; retention TTL cleanup is not implemented.
 - **Permissions:** config, DB, logs, blobs and exports are `0600`; app dirs `0700`.
@@ -195,9 +210,9 @@ The design is fixed even though the code is not written yet:
 ## 10. Reporting design
 
 - `reporting/builder.py` assembles `ReportData` from storage and applies the redaction policy once. `terminal.py`, `markdown.py` and `jsonfmt.py` only render what the builder provides.
-- **Terminal:** Rich tables for session metadata, summary metrics, queries, sources with status/domain/title/URL and redaction counts, and sensitive findings (full values only in permitted local view).
-- **Markdown:** session table, summary, queries, sources, sensitive findings (with a redaction notice where applicable), notes and limitations; table cells escape `|` and collapse newlines.
-- **JSON:** `schema_version: "report-v1"`, tool version, generated timestamp, `include_sensitive`, session (including summary and budget snapshot), consent, queries, sources with hashes/statuses, findings with redaction flags. Stable IDs allow downstream tooling.
+- **Terminal:** Rich tables for session metadata, summary metrics (including LLM/claim counters), queries, sources with status/domain/title/URL and redaction counts, and a Findings table with category, sensitivity, claim/text, evidence quote, method and verification (sensitive values shown in full only in permitted local view).
+- **Markdown:** session table, summary, queries, sources, Findings table (with a redaction notice where applicable), notes and limitations; table cells escape `|` and collapse newlines. Notes state that verified quotes prove existence, not truth.
+- **JSON:** `schema_version: "report-v1"`, tool version, generated timestamp, `include_sensitive`, session (including summary and budget snapshot), consent, queries, sources with hashes/statuses, findings with redaction flags, `evidence_quote`, `extraction_method`, claim fields, confidence and verification. Stable IDs allow downstream tooling.
 - Reports state that coverage is limited to examined sources, list blocked/failed sources, and do not claim completeness. Evidence-archive ZIP manifests, remediation sections and coverage-gap statistics are planned.
 
 ## 11. Remediation (planned, Phase 5)

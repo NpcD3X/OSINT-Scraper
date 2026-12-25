@@ -8,7 +8,7 @@ OSINT-Scraper separates three capabilities. A provider implements one of them; t
 | Extraction | `ExtractionProvider.extract(url)` | **Direct HTTP** (policy-bound fetch + readability) | **TinyFish** (after verifying current API), optional Playwright extra |
 | LLM | `LLMProvider.complete(messages, model, json_schema, temperature)` | **OpenRouter**, **Ollama** (local) | Additional compatible providers |
 
-LLM adapters are implemented and unit-tested, but the v0.1 research pipeline does not call an LLM. Wiring them in (with evidence-span checks and egress consent) is Phase 4 work.
+LLM providers are now wired into the research pipeline for **optional** claim extraction. They are selected per run with `--llm-provider <name>` (or the guided LLM menu); without one, the pipeline runs deterministic-only and produces no LLM claims. Nothing is sent to an LLM unless it is selected for that run.
 
 ## Built-in provider reference
 
@@ -30,19 +30,32 @@ LLM adapters are implemented and unit-tested, but the v0.1 research pipeline doe
 
 ### OpenRouter — LLM
 
-- **Kind:** LLM. **Egress:** external API (prompts/content go to OpenRouter and the selected model provider). `ProviderInfo.external_egress` is `true`.
+- **Kind:** LLM, used for optional evidence-quoted claim extraction when `--llm-provider openrouter` is selected. **Egress:** external API (research target context, page text and prompts go to OpenRouter and the selected model provider). `ProviderInfo.external_egress` is `true`.
 - **Key:** `OPENROUTER_API_KEY` or `OSINT_SCRAPER_OPENROUTER_API_KEY`, or keyring.
 - **Model:** required. Set with `providers set-model openrouter <model>` (config field `providers.openrouter.model`).
 - **Endpoint:** `POST {base_url}/chat/completions` (default base `https://openrouter.ai/api/v1`), OpenAI-compatible messages, optional `response_format` JSON schema when `json_schema` is supplied, `temperature` default 0.0. The key is sent as `Authorization: Bearer ...`.
 - **Health check:** `GET {base_url}/key` (does not spend tokens).
-- **Usage** from the response is returned in `LLMResponse.usage`; not yet persisted to the cost ledger.
+- **Usage:** token counts from the response are persisted as `provider_calls.units` (total tokens) with latency; pricing/cost caps are not yet computed.
+- **Sensitive egress:** in a full-scope session, **all** pages are **skipped** for OpenRouter unless the user granted `--external-ai-sensitive-consent` (or answered yes in the guided flow) for that session. Outside full scope the stored text is already redacted before it can be sent.
 
 ### Ollama — local LLM
 
-- **Kind:** LLM. **Egress:** local by default (`http://localhost:11434`); if you point `base_url` at a remote host, prompts leave the machine. No API key.
+- **Kind:** LLM, used for optional evidence-quoted claim extraction when `--llm-provider ollama` is selected. **Egress:** local by default (`http://localhost:11434`); if you point `base_url` at a remote host, prompts leave the machine and that risk is yours to manage. No API key.
 - **Model:** required. Set with `providers set-model ollama <model>`.
 - **Endpoint:** `POST {base_url}/api/chat`, `stream: false`, `options.temperature`; JSON schema is passed as the `format` field.
 - **Health check:** `GET {base_url}/api/tags`, and verifies the configured model is installed when one is set.
+- **Sensitive handling:** local providers are not blocked by the external-LLM egress rule, because text stays on the machine. The session's consent scope still governs what is stored and reported.
+- **Usage:** prompt/eval token counts are persisted as `provider_calls.units` when reported.
+
+### LLM claim extraction contract
+
+The claim prompt, JSON schema, parser and verifier live in `extraction/claims.py` (see [ADR 0004](adr/0004-llm-claim-verification.md)). In short:
+
+- Page text is marked as untrusted data; the model has no tools; only JSON matching a strict schema is requested.
+- Each claimed fact must include a verbatim `quote`; the claim is stored only if the quote is an exact substring of the text the model was shown. The span is computed from the stored text. Rejected claims are counted (`claims_rejected`).
+- Claim categories exclude `sensitive_personal`; sensitive personal data is handled by detectors under the consent scope.
+- Provider errors and invalid payloads are recorded (counted in `llm_errors`, logged in `provider_calls`) and never abort the research run.
+- Limits: `llm.max_input_chars` (default 12,000 characters per page; text beyond that is not shown to the model) and `llm.max_claims_per_page` (default 25).
 
 ## Configuration and commands
 
@@ -70,7 +83,8 @@ The original brief lists TinyFish as an extraction provider "subject to availabl
 1. Verify the current official API, auth scheme and response format from its documentation.
 2. Implement it under `providers/extract/tinyfish.py` with the same safety requirements: no bypass of robots.txt/policy blocks, bounded size/time, no credential logging, injected HTTP transport for tests.
 3. Route to it only as a fallback when direct extraction yields little content and the page is permitted; **never** use it to fetch a URL that direct HTTP blocked for policy reasons.
-4. Add tests with mock transports and document egress/cost in this file.
+4. Apply the same external-LLM-style egress disclosure and consent gating if page text is sent to TinyFish as a third-party service; record `external_egress = true` and document what data is sent.
+5. Add tests with mock transports and document egress/cost in this file.
 
 ## Adding an adapter
 
@@ -83,5 +97,6 @@ The original brief lists TinyFish as an extraction provider "subject to availabl
 ## Provider independence rules
 
 - No commercial API is mandatory. Without a search key the tool still installs, diagnoses, stores, reports and runs tests; live research needs at least one configured search provider (Tavily today).
-- Search, extraction and LLM stay decoupled: a research run only needs a search provider and an extraction provider. Running with no LLM is the default.
+- Search, extraction and LLM stay decoupled: a research run only needs a search provider and an extraction provider. Running with no LLM is the default; LLMs are opt-in per run.
 - When more adapters exist, routing/failover must never route a policy-blocked URL through another provider.
+- LLM output is never treated as an authority: only claims with verified exact quotes are stored, with `extraction_method` and verification status recorded.

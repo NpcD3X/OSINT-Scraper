@@ -14,7 +14,7 @@ Implemented:
 - Package scaffold, `pyproject.toml`, `uv.lock`, CI workflow.
 - Typed TOML config with validation and defaults; XDG paths with `OSINT_SCRAPER_HOME`; `0700`/`0600` permissions.
 - Secret store (env-first, timeout-guarded keyring), redaction and private rotating logs.
-- Domain enums/models, SQLite schema v1, repository, content-addressed gzip blob store.
+- Domain enums/models, SQLite schema (now v2 with claim/evidence columns), repository, content-addressed gzip blob store.
 - Provider Protocols, typed errors, registry/status matrix, factories, mock search provider.
 - CLI skeleton: `doctor`, `config show/path`, `providers` commands, `sessions` commands, `research` guided + scripted.
 - Test suite: unit, integration, CLI/end-to-end; ruff + mypy clean.
@@ -22,7 +22,7 @@ Implemented:
 Remaining for Phase 2 polish:
 - Lazy imports to cut CLI startup time (currently ~2 seconds, mostly trafilatura/tldextract).
 - `pip-audit` / dependency licence check in CI.
-- Project URLs/classifiers in `pyproject.toml`; optional `CHANGELOG.md`.
+- Optional `CHANGELOG.md`.
 
 ## Phase 3 — Research engine (initial slice done, hardening next)
 
@@ -41,11 +41,19 @@ Next:
 - Evidence archive export (ZIP + manifest hashes) and a `verify` command.
 - Raw-snapshot TTL cleanup and retention.
 
-## Phase 4 — Intelligence and verification (planned)
+## Phase 4 — Intelligence and verification (in progress)
 
-- Claim/fact extraction: deterministic patterns first; optional LLM extraction via OpenRouter/Ollama with strict JSON schema, exact quote spans and span-existence verification against stored text. Reject any claim not tied to verified evidence.
-- Wire LLM into the engine with: no tool access for the model, page content as untrusted data, separate `external_llm_sensitive_consent`, egress disclosure, deterministic fallback when no model is configured.
-- Content classification: professional, employment, affiliation, social profile, contact, publication, business, corporate registry, media, regulatory, photograph, sensitive-personal, other; source reliability tiers and rationale.
+Implemented:
+- Optional LLM claim extraction wired into the research pipeline (OpenRouter or local Ollama, selected per run via `--llm-provider` or the guided LLM menu). The pipeline remains deterministic-only when no LLM is selected.
+- Strict JSON-schema prompt with page text marked untrusted and no tool access; page input capped by `llm.max_input_chars`; claims capped by `llm.max_claims_per_page`.
+- Exact-quote verification against the shown stored text with computed character spans, dedupe and rejection accounting; verified claims stored as findings with `evidence_quote`, `extraction_method="llm"`, claim subject/predicate/object and clamped confidence; `report-v1` exposes the new fields.
+- External-LLM egress gating: outside full scope only redacted stored text can be sent; in full scope external providers receive no page text unless `--external-ai-sensitive-consent` (or the guided answer) grants explicit session consent; local Ollama is not externally gated. `consent_records.external_llm_sensitive` records the resolved decision.
+- LLM provider/payload errors are non-fatal, counted in `llm_errors`, and logged to `provider_calls` with latency and token units. See [ADR 0004](adr/0004-llm-claim-verification.md).
+
+Next:
+- Rule-based deterministic claim patterns for no-LLM runs (LLM claims are currently the only claim source).
+- Content classification refinements and source reliability tiers/rationale (finding categories exist; reliability scoring is planned).
+- Sensitive-data expansion: broader PII detectors (address, DOB, identifiers), credential-like detection dropped with a content-free note, photo URL handling; respect consent/purpose matrix.
 - Sensitive-data expansion: broader PII detectors (address, DOB, identifiers), credential-like detection dropped with a content-free note, photo URL handling; respect consent/purpose matrix.
 - Identity resolution: features and transparent scoring, candidate clusters, review queue CLI (merge/split/reject with reasons), never auto-merge; company anchors via registration/domain.
 - Verification: corroboration across independent publishers, contradictions, statuses (`directly_supported`, `corroborated`, `single_source`, `possible_match`, `unverified`, `conflicting`) and findings confidence.
@@ -63,5 +71,5 @@ Next:
 
 ## Phase 6 — Testing and hardening (ongoing)
 
-- Already: 146 tests covering policy matrix, config, secrets/redaction, storage, netguard, fetcher (robots, redirects, SSRF, limits), provider adapters, PII redaction, query planning, budgets, runner end-to-end, CLI end-to-end and guided flow.
+- Already: 181 tests covering policy matrix, config, secrets/redaction, storage/migrations, netguard, fetcher (robots, redirects, SSRF, limits), provider adapters, PII redaction, claim parsing/verification, LLM egress gating, runner end-to-end, CLI end-to-end including LLM claims and guided flows.
 - Next: property-based tests (Hypothesis) for canonicalisation/redaction, prompt-injection fixture tests for LLM extraction, more CLI negative paths, optional live smoke tests behind an explicit marker (never in default CI), `pip-audit`, release checklist, docs for troubleshooting, optional SQLCipher at-rest encryption evaluation, DNS-pinning improvement for the SSRF guard.

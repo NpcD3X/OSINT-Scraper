@@ -21,7 +21,8 @@ Python 3.12+ is required. Tests must not make live network requests; use `httpx.
 - **Policy:** never add a flag that bypasses `robots.txt`, rate limits, login walls, CAPTCHAs or paywalls, and never route a policy-blocked URL through another provider. Sensitive data must stay behind the consent/purpose matrix in `privacy/policy.py`.
 - **Secrets:** never log, print, commit or include API keys in config, tests, fixtures or reports. Use fake keys like `tvly-dummy-key` in tests only.
 - **Providers:** map failures to the typed errors in `providers/errors.py`; include a `ProviderInfo` with egress disclosure; add mock-transport tests; do not describe unverified adapters as complete (update docs/roadmap status honestly).
-- **Evidence and honesty:** do not add functionality that presents LLM output or unresolved matches as established fact. New storage fields should preserve provenance (URL, spans, hashes, timestamps) where relevant.
+- **Evidence and honesty:** do not add functionality that presents LLM output or unresolved matches as established fact. LLM claims must remain quote-verified against stored text (see [ADR 0004](docs/adr/0004-llm-claim-verification.md)); never store unverified model output as a finding. New storage fields should preserve provenance (URL, spans, hashes, timestamps) where relevant.
+- **LLM egress:** keep the gating in `privacy/policy.py` authoritative. Outside full scope only redacted stored text may reach an LLM; in full scope no page text goes to an external provider without explicit session consent; local providers follow the same consent scope.
 - **Dependencies:** keep the dependency set minimal; prefer one well-maintained library over several small ones. Verify that new dependencies have licences compatible with AGPL-3.0 (no GPLv2-only or proprietary code). Update `uv.lock` with `uv lock`.
 - **Docs:** update README status table and relevant docs when behaviour changes.
 
@@ -34,7 +35,11 @@ Python 3.12+ is required. Tests must not make live network requests; use `httpx.
   uv run mypy src
   uv run pytest
   ```
-- 146 tests exist at the time of writing; keep them fast and deterministic.
+- 180 tests exist at the time of writing; keep them fast and deterministic. Provider tests use mock transports or `FakeLLMProvider`; no live API calls or real keys.
+
+## Installation documentation
+
+User-facing install steps live in the README (`Installation`, `First-run setup`, `Updating and uninstalling`, `Troubleshooting`). When commands, dependencies, Python versions or first-run behaviour change, update the README installation steps and `docs/usage.md` in the same pull request.
 
 ## Pull requests
 

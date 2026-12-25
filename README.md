@@ -4,9 +4,9 @@
 
 Local-first, evidence-based OSINT and digital-footprint research for the terminal.
 
-OSINT-Scraper searches public information about a target (person, company, username, email, phone, domain or address), extracts and stores what it finds with provenance, and produces structured reports. It is built to be provider-independent: search, extraction and LLM backends are separate adapters, and the core works without an LLM.
+OSINT-Scraper searches public information about a target (person, company, username, email, phone, domain or address), extracts and stores what it finds with provenance, and produces structured reports. It is built to be provider-independent: search, extraction and LLM backends are separate adapters, and the core works without an LLM. When an LLM is enabled, it can extract factual claims — but only claims whose supporting quote is verified verbatim in the stored page text.
 
-> **Status: 0.1.0 alpha.** This is the first working slice. See [What works today](#what-works-today) for exactly what is implemented and what is still planned.
+> **Status: 0.1.0 alpha.** This is an early working slice. See [What works today](#what-works-today) for exactly what is implemented and what is still planned.
 
 > **Responsible use.** OSINT-Scraper is for lawful, legitimate research and personal digital-footprint audits. It only accesses public pages; it respects `robots.txt`, rate limits and access controls, and will not bypass logins, CAPTCHAs, paywalls or other technical restrictions. It does not ingest breached or stolen data and has no automated-contact features. You are responsible for complying with applicable law (for example GDPR/POPIA) and website terms. Read [DISCLAIMER.md](DISCLAIMER.md) before use.
 
@@ -18,7 +18,9 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Provider management (`list`, `test`, `set-key`, `set-model`, `enable`, `disable`) | Implemented |
 | Search adapter: **Tavily** | Implemented |
 | Extraction adapter: **Direct HTTP** (policy-bound fetch + readability extraction) | Implemented |
-| LLM adapters: **OpenRouter**, **Ollama** | Adapters implemented; not yet called by the research pipeline |
+| LLM adapters: **OpenRouter**, **Ollama** | Implemented |
+| Optional LLM claim extraction with strict JSON schema, exact-quote verification and external-LLM egress gating | Implemented |
+| Deterministic-only mode (no LLM required) | Implemented |
 | Query planning (deterministic families, sensitive-query gating) | Implemented |
 | Per-run budgets: queries, pages, elapsed time | Implemented |
 | Deduplication (canonical URLs) + content-addressed evidence blobs | Implemented |
@@ -28,31 +30,151 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Reports: terminal, Markdown, JSON, redaction controls | Implemented |
 | Session deletion including unreferenced evidence blobs | Implemented |
 | Output validation: ruff, mypy, pytest suite, CI | Implemented |
-| Cost ledger + budget caps | Partial: call logs exist; price table/caps not enforced yet |
-| Identity resolution, claim verification, contradictions | Planned (Phase 4) |
-| LLM-assisted planning/extraction wired into the engine | Planned (Phase 4) |
+| Cost ledger + budget caps | Partial: call logs and token counts exist; price table/caps not enforced yet |
+| Source reliability scoring, corroboration, contradictions | Planned (Phase 4) |
+| Identity resolution and review queue | Planned (Phase 4) |
+| Rule-based deterministic claim patterns | Planned (Phase 4) |
 | TinyFish extraction adapter | Planned (pending verification of current API) |
 | Evidence archive ZIP, screenshot capture, raw-snapshot TTL cleanup | Planned |
 | Remediation register, request templates, status tracker | Planned (Phase 5) |
 | Optional Playwright browser extractor | Planned |
 
-## Install
+## Installation
 
-Requirements: Linux, Python 3.12 or newer, and [uv](https://docs.astral.sh/uv/) (recommended) or pip.
+### Requirements
+
+- Linux (tested on Ubuntu/Debian-family systems; other Linux distributions with Python 3.12+ should work)
+- **Python 3.12 or newer** (3.12 and 3.13 are tested in CI)
+- One of: [uv](https://docs.astral.sh/uv/) (recommended), [pipx](https://pipx.pypa.io/), or pip inside a virtual environment
+- Network access to GitHub/PyPI for installation, and to your chosen providers and public pages at runtime
+- Optional: an OS keyring (Secret Service) if you want to store API keys outside environment variables. Headless setups can use environment variables instead.
+
+Check your Python version first:
+
+```bash
+python3 --version    # should be 3.12 or newer
+```
+
+### Option A — Install as an isolated command with uv (recommended)
+
+Install `uv` if you do not have it:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# Make sure ~/.local/bin is on your PATH, then reopen your shell or:
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Install the latest `main` directly from GitHub:
+
+```bash
+uv tool install "git+https://github.com/NpcD3X/OSINT-Scraper.git"
+osint-scraper --version
+osint-scraper doctor
+```
+
+Or install from a local clone:
+
+```bash
+git clone https://github.com/NpcD3X/OSINT-Scraper.git
+cd OSINT-Scraper
+uv tool install .
+osint-scraper --version
+```
+
+`uv tool install` places the `osint-scraper` executable in `~/.local/bin` (make sure that directory is on your `PATH`). `uv` manages Python itself if needed.
+
+### Option B — Install with pipx
+
+```bash
+python3 -m pip install --user pipx
+python3 -m pipx ensurepath          # reopen the shell afterwards
+pipx install "git+https://github.com/NpcD3X/OSINT-Scraper.git"
+osint-scraper --version
+```
+
+### Option C — Install from source in a virtual environment
+
+Use this if you want the development tools and test suite:
 
 ```bash
 git clone https://github.com/NpcD3X/OSINT-Scraper.git
 cd OSINT-Scraper
 uv sync --extra dev
-uv run osint-scraper doctor
+source .venv/bin/activate          # optional; otherwise prefix commands with `uv run`
+osint-scraper doctor
 ```
 
-Or install it as a standalone tool:
+Without `uv`, use a standard virtual environment with pip:
 
 ```bash
-uv tool install .
-osint-scraper --help
+git clone https://github.com/NpcD3X/OSINT-Scraper.git
+cd OSINT-Scraper
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install .
+osint-scraper doctor
 ```
+
+For development installs with pip, use `python -m pip install -e ".[dev]"` instead.
+
+### First-run setup
+
+```bash
+# 1. Check local directories, database, config and provider readiness (no network calls)
+osint-scraper doctor
+
+# 2. Configure a search provider key (required for live research today)
+export TAVILY_API_KEY="tvly-..."
+#    or store it in the OS keyring:
+#    osint-scraper providers set-key tavily
+
+# 3. Optional: configure an LLM for claim extraction
+export OPENROUTER_API_KEY="sk-or-..."        # external provider
+osint-scraper providers set-model openrouter "your-chosen-model"
+#    or local Ollama (no API key):
+osint-scraper providers set-model ollama "llama3.2"
+
+# 4. Confirm providers
+osint-scraper providers list
+osint-scraper providers test http
+
+# 5. Start a guided research session
+osint-scraper research
+```
+
+Follow the [Troubleshooting](#troubleshooting) section below if a step fails.
+
+### Updating and uninstalling
+
+| Installed with | Update | Uninstall |
+| --- | --- | --- |
+| `uv tool install "git+..."` | `uv tool upgrade osint-scraper` | `uv tool uninstall osint-scraper` |
+| `uv tool install .` (local clone) | `git pull` then `uv tool install --force .` | `uv tool uninstall osint-scraper` |
+| `pipx install "git+..."` | `pipx upgrade osint-scraper` | `pipx uninstall osint-scraper` |
+| Source checkout + `uv sync` | `git pull` then `uv sync --extra dev` | remove the clone and `.venv` |
+
+To remove local research data (sessions, evidence blobs, logs, config and exports):
+
+```bash
+# Prefer deleting sessions through the CLI while you still have it installed:
+osint-scraper sessions delete <session-id> --yes
+# Remove all remaining app data and configuration (irreversible):
+rm -rf ~/.config/osint-scraper ~/.local/share/osint-scraper
+# If you set OSINT_SCRAPER_HOME, remove that directory instead.
+```
+
+### Troubleshooting
+
+- **`osint-scraper: command not found`** — ensure the tool directory is on your `PATH` (`export PATH="$HOME/.local/bin:$PATH"`), then reopen your shell or reload its profile.
+- **`No search provider is ready`** — set `TAVILY_API_KEY` (or `OSINT_SCRAPER_TAVILY_API_KEY`), or run `osint-scraper providers set-key tavily`, then check `osint-scraper providers list`.
+- **Keyring prompt hangs or fails on a server/container** — use environment variables instead. Keyring reads time out quickly and fall back to env vars; writes may take longer before reporting an error.
+- **`Python 3.12 or newer is required`** — install a newer Python (for `uv`, run `uv python install 3.12`) and reinstall the tool.
+- **No claims are extracted** — claim extraction is opt-in: pass `--llm-provider ollama` (local) or `--llm-provider openrouter` (external), or choose an LLM in the guided flow after configuring a model. Without an LLM the tool still runs deterministically and saves sources/sensitive findings.
+- **External LLM claims are skipped in a full-scope session** — when sensitive discovery is enabled for a self/authorised personal audit, no page text is sent to an external LLM unless you explicitly pass `--external-ai-sensitive-consent` (or answer yes in the guided flow). Use local Ollama or grant consent for that session if appropriate.
+- **`status: partial`** — a configured query/page/time budget was reached or a query failed. Results collected so far are saved and reported.
+- **Inspect paths** — run `osint-scraper config path` and `osint-scraper config show` (the latter never shows secrets).
 
 ## Configure providers
 
@@ -61,34 +183,36 @@ API keys are read from environment variables first, then the OS keyring. They ar
 ```bash
 export TAVILY_API_KEY="tvly-..."          # search (required for live research today)
 export OPENROUTER_API_KEY="sk-or-..."     # optional LLM provider
-uv run osint-scraper providers list
+osint-scraper providers list
 ```
 
 Store keys in the OS keyring instead:
 
 ```bash
-uv run osint-scraper providers set-key tavily
-uv run osint-scraper providers set-key openrouter
-uv run osint-scraper providers set-model openrouter "your-chosen-model"
-uv run osint-scraper providers set-model ollama "llama3.2"
-uv run osint-scraper providers test http
-uv run osint-scraper providers test tavily   # runs one minimal search; may use one credit
+osint-scraper providers set-key tavily
+osint-scraper providers set-key openrouter
+osint-scraper providers set-model openrouter "your-chosen-model"
+osint-scraper providers set-model ollama "llama3.2"
+osint-scraper providers test http
+osint-scraper providers test tavily   # runs one minimal search; may use one credit
+osint-scraper providers test openrouter
+osint-scraper providers test ollama
 ```
 
-If the keyring is unavailable (common on headless Linux), use environment variables. Keyring reads time out quickly so a missing secret service never hangs the CLI.
+If the keyring is unavailable (common on headless Linux), use environment variables. Keyring reads time out quickly so a missing secret service never hangs the CLI. See [docs/providers.md](docs/providers.md) for endpoints, egress and costs.
 
 ## Run research
 
-Guided mode walks through target, purpose, subject relationship, explicit sensitive-data consent, depth and jurisdiction:
+Guided mode walks through target, purpose, subject relationship, explicit sensitive-data consent, depth, optional LLM selection (when a provider is ready) and jurisdiction:
 
 ```bash
-uv run osint-scraper research
+osint-scraper research
 ```
 
 Scripted mode requires explicit options, including `--sensitive-consent`:
 
 ```bash
-uv run osint-scraper research \
+osint-scraper research \
   --target "Jane Doe" \
   --type person \
   --context "Example Corp" \
@@ -101,6 +225,40 @@ uv run osint-scraper research \
 
 `--type` accepts `person`, `company`, `username`, `email`, `phone`, `domain`, `address`. `--purpose` accepts `personal_audit`, `company_audit`, `public_company_research`, `other`. `--depth` accepts `quick`, `standard`, `deep`.
 
+### Optional LLM claim extraction
+
+Add `--llm-provider` to extract factual claims from each fetched page. Without it the run is deterministic-only and produces no claims. Models are configured with `osint-scraper providers set-model`, not a per-run flag.
+
+```bash
+# Local: page content stays on your machine (Ollama must be running with the model installed)
+osint-scraper research \
+  --target "Jane Doe" --type person --purpose personal_audit --relationship self \
+  --depth standard --sensitive-consent no \
+  --llm-provider ollama
+
+# External provider (OpenRouter): queries/page text go to OpenRouter and the chosen model provider
+osint-scraper research \
+  --target "Jane Doe" --type person --purpose personal_audit --relationship self \
+  --depth standard --sensitive-consent no \
+  --llm-provider openrouter
+
+# Full-scope personal audit: allow sending stored text that may contain sensitive values
+# to an EXTERNAL LLM provider for this session only (off by default)
+osint-scraper research \
+  --target "Jane Doe" --type person --purpose personal_audit --relationship self \
+  --depth standard --sensitive-consent yes \
+  --llm-provider openrouter --external-ai-sensitive-consent
+```
+
+How claims are handled:
+
+- The LLM receives at most `llm.max_input_chars` characters per page (default 12,000) plus strict JSON-schema instructions; page text is marked as untrusted data and the model has no tools.
+- A claim is stored only if its `quote` is an **exact substring** of the text the model was shown. The accepted quote and its character span are stored with the claim; claims with missing, altered or fabricated quotes are rejected and counted in the summary.
+- Accepted claims are findings with `extraction_method: "llm"` and `verification_status: "directly_supported"`. Verification proves the quote exists, not that the claim is true, complete or unbiased; reports label claims as machine-extracted leads.
+- LLM failures (provider error, malformed JSON) never abort a research run: the source is kept, the error is counted and logged in `provider_calls`, and the run continues.
+- **Egress rule:** when no/limited sensitive consent is given, the stored text is already redacted before any LLM sees it. For a full-scope session, **all** pages are skipped for external LLM providers unless `--external-ai-sensitive-consent` is granted, because raw stored text may contain sensitive values even if a detector missed them. Local Ollama is never blocked by this external-egress rule but still obeys the session's consent scope.
+- Claim categories exclude `sensitive_personal`; sensitive data is handled separately by detectors.
+
 ### Sensitive-data policy
 
 Consent is session-specific, recorded in the database and included in reports.
@@ -112,31 +270,32 @@ Consent is session-specific, recorded in the database and included in reports.
 
 - Credentials and authentication secrets are never stored.
 - Raw HTML snapshots are off by default and are only stored under full scope when `reporting.include_raw_snapshots = true`.
-- External LLM egress for sensitive content requires separate consent; the v0.1 pipeline does not call an LLM at all.
+- External LLM egress in a full-scope session requires separate session consent for all page text; outside full scope external providers receive redacted text. Local Ollama keeps text on your machine.
 - If the search provider or a site is unreachable or blocked, the source is listed with its status; blocked requests are never bypassed or retried through another provider.
 
 ## Sessions and reports
 
 ```bash
-uv run osint-scraper sessions list
-uv run osint-scraper sessions show <session-id>
-uv run osint-scraper sessions report <session-id> --format markdown
-uv run osint-scraper sessions report <session-id> --format json --output report.json
-uv run osint-scraper sessions report <session-id> --format markdown --include-sensitive
-uv run osint-scraper sessions delete <session-id> --yes
+osint-scraper sessions list
+osint-scraper sessions show <session-id>
+osint-scraper sessions report <session-id> --format markdown
+osint-scraper sessions report <session-id> --format json --output report.json
+osint-scraper sessions report <session-id> --format markdown --include-sensitive
+osint-scraper sessions delete <session-id> --yes
 ```
 
+- The **Findings** section includes detector findings and verified LLM claims, each with category, sensitivity, claim text, evidence quote, extraction method, verification status and source ID.
 - Markdown and JSON exports are **redacted by default**. `--include-sensitive` only takes effect for full-scope sessions.
 - Export files are written with `0600` permissions.
 - `sessions delete` removes the session's database rows and any evidence blobs no longer referenced anywhere.
-- JSON reports use the versioned `report-v1` schema.
+- JSON reports use the versioned `report-v1` schema; claim fields are part of the schema (`evidence_quote`, `extraction_method`, `claim_subject`, `claim_predicate`, `claim_object`).
 
 Other commands:
 
 ```bash
-uv run osint-scraper doctor          # local diagnostics; no network calls, no keys printed
-uv run osint-scraper config show     # effective non-secret config as TOML
-uv run osint-scraper config path     # config/data locations
+osint-scraper doctor          # local diagnostics; no network calls, no keys printed
+osint-scraper config show     # effective non-secret config as TOML
+osint-scraper config path     # config/data locations
 ```
 
 ## How a run works
@@ -147,18 +306,19 @@ CLI → session + consent record → query planner (deterministic)
     → policy-bound fetch (robots.txt, SSRF guard, limits)
     → readable-text extraction → sensitive detection → consent gate/redaction
     → SHA-256 content-addressed blob store + SQLite records
+    → optional LLM claim extraction → exact-quote verification → findings
     → terminal / Markdown / JSON report
 ```
 
 - **QUICK / STANDARD / DEEP** presets control query, page and time limits. Defaults are 10 queries / 25 pages / 5 minutes, 40 / 100 / 15 minutes, and 120 / 300 / 30 minutes. Users can change them in `config.toml`.
 - When a limit is reached the run ends gracefully as `partial` and the report says so.
-- Lead expansion from discovered identifiers, LLM-assisted planning/extraction, identity matching, corroboration and remediation are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md).
+- Lead expansion from discovered identifiers, identity matching, corroboration, contradictions and remediation are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md).
 
 ## Data and privacy
 
 - Default locations follow XDG: `~/.config/osint-scraper/` for config and `~/.local/share/osint-scraper/` for the SQLite database, evidence blobs and logs. Set `OSINT_SCRAPER_HOME` to keep everything under one directory.
 - Directories are created with `0700` permissions; config, database, logs, blobs and exports use `0600`.
-- No telemetry, no cloud storage requirement, no automatic report sharing. Outbound network traffic only goes to configured providers and the public pages being researched.
+- No telemetry, no cloud storage requirement, no automatic report sharing. Outbound network traffic only goes to configured providers (including the selected external LLM, if any) and the public pages being researched.
 - The SQLite database is not encrypted at rest. Use full-disk encryption for sensitive local archives; see [docs/threat-model.md](docs/threat-model.md).
 
 ## Documentation
@@ -183,7 +343,7 @@ uv run mypy src
 uv run pytest
 ```
 
-Tests never make live network requests: provider calls use `httpx.MockTransport`, DNS uses a fake resolver, and the research engine is exercised end-to-end with a deterministic mock search provider and local HTML fixtures.
+Tests never make live network requests: provider calls use `httpx.MockTransport`, DNS uses a fake resolver, LLM tests use an in-memory fake provider, and the research engine is exercised end-to-end with a deterministic mock search provider and local HTML fixtures.
 
 ## Licence
 
