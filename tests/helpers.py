@@ -9,6 +9,15 @@ from typing import Any
 
 import httpx
 
+from osint_scraper.domain.enums import ProviderKind
+from osint_scraper.providers.base import (
+    LLMMessage,
+    LLMResponse,
+    ProviderHealth,
+    ProviderInfo,
+)
+from osint_scraper.providers.errors import ProviderError
+
 PUBLIC_IP = "93.184.216.34"
 PUBLIC_IP_2 = "93.184.216.35"
 
@@ -43,3 +52,66 @@ def make_transport(
         return httpx.Response(status, headers=headers, content=content)
 
     return httpx.MockTransport(handler), calls
+
+
+class FakeLLMProvider:
+    """In-memory LLM provider for pipeline and CLI tests (no network)."""
+
+    def __init__(
+        self,
+        responses: str | list[str] = '{"claims": []}',
+        *,
+        name: str = "fake-llm",
+        external_egress: bool = False,
+        usage: dict[str, int] | None = None,
+        fail_with: Exception | None = None,
+    ) -> None:
+        self.info = ProviderInfo(
+            name=name,
+            kind=ProviderKind.LLM,
+            title="Fake LLM",
+            description="Test-only LLM provider.",
+            requires_api_key=False,
+            external_egress=external_egress,
+        )
+        self._responses = [responses] if isinstance(responses, str) else list(responses)
+        self._usage = dict(usage) if usage is not None else {"total_tokens": 42}
+        self._fail_with = fail_with
+        self.calls: list[dict[str, Any]] = []
+        self.closed = False
+
+    async def complete(
+        self,
+        messages: list[LLMMessage],
+        *,
+        model: str | None = None,
+        json_schema: dict[str, Any] | None = None,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        self.calls.append(
+            {
+                "messages": messages,
+                "model": model,
+                "json_schema": json_schema,
+                "temperature": temperature,
+            }
+        )
+        if self._fail_with is not None:
+            if isinstance(self._fail_with, ProviderError):
+                raise self._fail_with
+            raise self._fail_with
+        if not self._responses:
+            raise AssertionError("FakeLLMProvider received more calls than scripted responses")
+        index = min(len(self.calls) - 1, len(self._responses) - 1)
+        return LLMResponse(
+            text=self._responses[index],
+            model=model or "fake-model",
+            provider=self.info.name,
+            usage=dict(self._usage),
+        )
+
+    async def health_check(self) -> ProviderHealth:
+        return ProviderHealth(ok=True, message="Fake LLM is ready.")
+
+    async def aclose(self) -> None:
+        self.closed = True

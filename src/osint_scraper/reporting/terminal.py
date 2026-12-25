@@ -47,9 +47,9 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
     console.print(meta)
     if session.error:
         console.print(f"[red]Error:[/red] {escape(session.error)}")
-    if session.sensitive_scope != "full" and report.findings:
+    if any(finding.redacted for finding in report.findings):
         console.print(
-            "[yellow]Sensitive findings were redacted because this session does not have full scope.[/yellow]"
+            "[yellow]Sensitive findings were redacted in this view.[/yellow]"
         )
 
     summary = session.summary or {}
@@ -68,6 +68,11 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             "sources_failed",
             "sensitive_findings",
             "redactions",
+            "claims_extracted",
+            "claims_rejected",
+            "llm_calls",
+            "llm_errors",
+            "llm_pages_skipped_egress",
             "hit_limit",
         ):
             if key in summary:
@@ -112,18 +117,22 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         console.print("No sources were examined.")
 
     if report.findings:
-        ftable = Table(title="Sensitive findings")
+        ftable = Table(title="Findings")
         ftable.add_column("Category")
         ftable.add_column("Sensitivity")
-        ftable.add_column("Text")
+        ftable.add_column("Claim / text")
+        ftable.add_column("Evidence quote")
+        ftable.add_column("Method")
         ftable.add_column("Verification")
         for finding in report.findings:
             ftable.add_row(
                 escape(finding.category),
                 escape(finding.sensitivity),
                 escape(finding.text),
+                escape(finding.evidence_quote or "-"),
+                escape(finding.extraction_method),
                 escape(finding.verification_status),
             )
         console.print(ftable)
-    elif session.sensitive_scope == "full":
-        console.print("No sensitive findings were detected in extracted content.")
+    else:
+        console.print("No findings were recorded.")

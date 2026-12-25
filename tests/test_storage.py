@@ -181,6 +181,41 @@ def test_blob_store_integrity_errors(blobs: BlobStore) -> None:
         blobs.get_text("0" * 64)
 
 
+def test_migration_002_upgrades_v1_findings_table(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "v1.sqlite3"
+    connection = sqlite3.connect(db_path)
+    connection.execute(
+        "CREATE TABLE findings ("
+        "id VARCHAR(32) PRIMARY KEY, session_id VARCHAR(32), source_id VARCHAR(32), "
+        "category VARCHAR(40), sensitivity VARCHAR(20), text TEXT, "
+        "evidence_span_start INTEGER, evidence_span_end INTEGER, "
+        "confidence FLOAT, verification_status VARCHAR(32), created_at DATETIME)"
+    )
+    connection.execute("PRAGMA user_version = 1")
+    connection.commit()
+    connection.close()
+
+    database = Database(db_path)
+    try:
+        with database.engine.connect() as sql:
+            columns = {
+                str(row[1]) for row in sql.exec_driver_sql("PRAGMA table_info(findings)")
+            }
+            version = int(sql.exec_driver_sql("PRAGMA user_version").scalar_one())
+    finally:
+        database.close()
+    assert version == SCHEMA_VERSION == 2
+    assert {
+        "evidence_quote",
+        "extraction_method",
+        "claim_subject",
+        "claim_predicate",
+        "claim_object",
+    } <= columns
+
+
 def test_database_rejects_future_schema(tmp_path: Path) -> None:
     db_path = tmp_path / "future.sqlite3"
     database = Database(db_path)

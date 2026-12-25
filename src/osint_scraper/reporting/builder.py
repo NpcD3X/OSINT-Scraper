@@ -21,8 +21,13 @@ class FindingView:
     category: str
     sensitivity: str
     text: str
+    evidence_quote: str | None
     confidence: float
     verification_status: str
+    extraction_method: str
+    claim_subject: str | None
+    claim_predicate: str | None
+    claim_object: str | None
     evidence_span_start: int | None
     evidence_span_end: int | None
     redacted: bool
@@ -51,8 +56,13 @@ def _finding_view(row: FindingRow, *, include_sensitive: bool) -> FindingView:
         category=row.category,
         sensitivity=row.sensitivity,
         text=REDACTED_SENSITIVE if redact else row.text,
+        evidence_quote=REDACTED_SENSITIVE if redact else row.evidence_quote,
         confidence=row.confidence,
         verification_status=row.verification_status,
+        extraction_method=row.extraction_method,
+        claim_subject=row.claim_subject,
+        claim_predicate=row.claim_predicate,
+        claim_object=row.claim_object,
         evidence_span_start=row.evidence_span_start,
         evidence_span_end=row.evidence_span_end,
         redacted=redact,

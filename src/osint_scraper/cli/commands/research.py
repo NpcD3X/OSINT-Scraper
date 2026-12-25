@@ -14,6 +14,7 @@ from osint_scraper.cli.prompts import guided_request
 from osint_scraper.cli.runtime import Runtime, build_runtime
 from osint_scraper.domain.enums import (
     Depth,
+    ProviderKind,
     ResearchPurpose,
     SessionStatus,
     SubjectRelationship,
@@ -22,10 +23,16 @@ from osint_scraper.domain.enums import (
 from osint_scraper.domain.models import SessionRequest, Target
 from osint_scraper.engine.runner import ResearchRunner, RunSummary
 from osint_scraper.errors import OsintScraperError
+from osint_scraper.privacy.policy import (
+    resolve_external_llm_sensitive_consent,
+    resolve_sensitive_scope,
+)
 from osint_scraper.providers.errors import ProviderError
 from osint_scraper.providers.registry import (
     build_extraction_provider,
+    build_llm_provider,
     build_search_provider,
+    get_provider_info,
     provider_infos,
     provider_status,
 )
@@ -50,16 +57,16 @@ def _consent(raw: str) -> bool:
 
 def _select_search_provider(runtime: Runtime, requested: str | None) -> str:
     if requested:
-        info = next((i for i in provider_infos() if i.name == requested), None)
+        info = get_provider_info(requested)
         if info is None:
             fail(f"Unknown provider: {requested!r}")
-        if info.kind.value != "search":
+        if info.kind is not ProviderKind.SEARCH:
             fail(f"Provider {requested!r} is not a search provider.")
         return requested
     ready = [
         info
         for info in provider_infos()
-        if info.kind.value == "search"
+        if info.kind is ProviderKind.SEARCH
         and provider_status(info, runtime.config, runtime.secrets).status == "ready"
     ]
     if not ready:
@@ -70,23 +77,66 @@ def _select_search_provider(runtime: Runtime, requested: str | None) -> str:
     return ready[0].name
 
 
+def _ready_llm_choices(runtime: Runtime) -> list[tuple[str, str, bool]]:
+    """Ready LLM providers as (name, display label, external_egress)."""
+    choices: list[tuple[str, str, bool]] = []
+    for info in provider_infos():
+        if info.kind is not ProviderKind.LLM:
+            continue
+        status = provider_status(info, runtime.config, runtime.secrets)
+        if status.status != "ready":
+            continue
+        settings = runtime.config.providers.get(info.name)
+        model = settings.model if settings is not None else None
+        label = info.title
+        if model:
+            label += f" ({model})"
+        label += " — external API" if info.external_egress else " — local"
+        choices.append((info.name, label, info.external_egress))
+    return choices
+
+
+def _select_llm_provider(runtime: Runtime, requested: str | None) -> str | None:
+    if not requested:
+        return None
+    info = get_provider_info(requested)
+    if info is None:
+        fail(f"Unknown provider: {requested!r}")
+    if info.kind is not ProviderKind.LLM:
+        fail(f"Provider {requested!r} is not an LLM provider.")
+    status = provider_status(info, runtime.config, runtime.secrets)
+    if status.status != "ready":
+        fail(f"LLM provider {requested!r} is not ready: {status.detail}")
+    return requested
+
+
 async def _execute(runtime: Runtime, request: SessionRequest) -> RunSummary:
-    search = build_search_provider(
-        request.search_provider or "tavily", runtime.config, runtime.secrets
-    )
-    extractor = build_extraction_provider("http", runtime.config, runtime.secrets)
+    search = None
+    extractor = None
+    llm = None
     try:
+        search = build_search_provider(
+            request.search_provider or "tavily", runtime.config, runtime.secrets
+        )
+        extractor = build_extraction_provider("http", runtime.config, runtime.secrets)
+        if request.llm_provider:
+            llm = build_llm_provider(request.llm_provider, runtime.config, runtime.secrets)
         runner = ResearchRunner(
             storage=runtime.storage,
             blobs=runtime.blobs,
             config=runtime.config,
             search_provider=search,
             extraction_provider=extractor,
+            llm_provider=llm,
         )
         return await runner.run(request)
     finally:
-        await search.aclose()
-        await extractor.aclose()
+        if search is not None:
+            await search.aclose()
+        if extractor is not None:
+            await extractor.aclose()
+        if llm is not None:
+            await llm.aclose()
 
 
 def research(
@@ -131,66 +181,106 @@ def research(
     ] = None,
     llm_provider: Annotated[
         str | None,
-        typer.Option("--llm-provider", help="Optional LLM provider recorded for the session."),
+        typer.Option(
+            "--llm-provider",
+            help=(
+                "LLM provider for optional evidence-quoted claim extraction "
+                "(e.g. openrouter, ollama). Omit for deterministic-only mode."
+            ),
+        ),
     ] = None,
+    external_ai_sensitive_consent: Annotated[
+        bool,
+        typer.Option(
+            "--external-ai-sensitive-consent",
+            help=(
+                "Explicitly allow sending stored text that may contain sensitive values to an "
+                "EXTERNAL LLM provider. Only effective for full-scope sessions; default: no."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Run a research session (interactive when --target is omitted)."""
     console = Console()
-    if target is None:
-        request = guided_request(console)
-    else:
-        missing: list[str] = []
-        if target_kind is None:
-            missing.append("--type")
-        if purpose is None:
-            missing.append("--purpose")
-        if depth is None:
-            missing.append("--depth")
-        if sensitive_consent is None:
-            missing.append("--sensitive-consent yes|no")
-        if missing:
-            fail(
-                "Missing required option(s) for scripted mode: "
-                + ", ".join(missing)
-                + ". Run `osint-scraper research` with no options for guided prompts.",
-                code=2,
-            )
-        kind = _enum(TargetKind, target_kind or "", "--type")
-        purpose_value = _enum(ResearchPurpose, purpose or "", "--purpose")
-        depth_value = _enum(Depth, depth or "", "--depth")
-        assert isinstance(kind, TargetKind)
-        assert isinstance(purpose_value, ResearchPurpose)
-        assert isinstance(depth_value, Depth)
-        if relationship is not None:
-            relationship_value = _enum(SubjectRelationship, relationship, "--relationship")
-            assert isinstance(relationship_value, SubjectRelationship)
-        elif purpose_value is ResearchPurpose.PERSONAL_AUDIT:
-            relationship_value = SubjectRelationship.SELF
+    runtime: Runtime | None = None
+    try:
+        if target is None:
+            try:
+                runtime = build_runtime()
+            except OsintScraperError as exc:
+                fail(str(exc))
+            request = guided_request(console, llm_choices=_ready_llm_choices(runtime))
         else:
-            relationship_value = SubjectRelationship.THIRD_PARTY
-        consent_value = _consent(sensitive_consent or "")
-        request = SessionRequest(
-            target=Target(kind=kind, value=target.strip(), context=context.strip() if context else None),
-            purpose=purpose_value,
-            relationship=relationship_value,
-            depth=depth_value,
-            sensitive_consent=consent_value,
-            jurisdiction=jurisdiction.strip() or "GDPR",
-            llm_provider=llm_provider,
-        )
-        if not target.strip():
-            fail("--target must not be blank.", code=2)
+            missing: list[str] = []
+            if target_kind is None:
+                missing.append("--type")
+            if purpose is None:
+                missing.append("--purpose")
+            if depth is None:
+                missing.append("--depth")
+            if sensitive_consent is None:
+                missing.append("--sensitive-consent yes|no")
+            if missing:
+                fail(
+                    "Missing required option(s) for scripted mode: "
+                    + ", ".join(missing)
+                    + ". Run `osint-scraper research` with no options for guided prompts.",
+                    code=2,
+                )
+            kind = _enum(TargetKind, target_kind or "", "--type")
+            purpose_value = _enum(ResearchPurpose, purpose or "", "--purpose")
+            depth_value = _enum(Depth, depth or "", "--depth")
+            assert isinstance(kind, TargetKind)
+            assert isinstance(purpose_value, ResearchPurpose)
+            assert isinstance(depth_value, Depth)
+            if relationship is not None:
+                relationship_value = _enum(SubjectRelationship, relationship, "--relationship")
+                assert isinstance(relationship_value, SubjectRelationship)
+            elif purpose_value is ResearchPurpose.PERSONAL_AUDIT:
+                relationship_value = SubjectRelationship.SELF
+            else:
+                relationship_value = SubjectRelationship.THIRD_PARTY
+            consent_value = _consent(sensitive_consent or "")
+            if not target.strip():
+                fail("--target must not be blank.", code=2)
+            request = SessionRequest(
+                target=Target(
+                    kind=kind,
+                    value=target.strip(),
+                    context=context.strip() if context else None,
+                ),
+                purpose=purpose_value,
+                relationship=relationship_value,
+                depth=depth_value,
+                sensitive_consent=consent_value,
+                external_llm_sensitive_consent=external_ai_sensitive_consent,
+                jurisdiction=jurisdiction.strip() or "GDPR",
+                llm_provider=llm_provider,
+            )
 
-    try:
-        runtime = build_runtime()
-    except OsintScraperError as exc:
-        fail(str(exc))
-    try:
+        if runtime is None:
+            try:
+                runtime = build_runtime()
+            except OsintScraperError as exc:
+                fail(str(exc))
         provider_name = _select_search_provider(runtime, search_provider)
-        request = request.model_copy(update={"search_provider": provider_name})
+        llm_name = _select_llm_provider(runtime, request.llm_provider)
+        request = request.model_copy(
+            update={"search_provider": provider_name, "llm_provider": llm_name}
+        )
+        if request.external_llm_sensitive_consent:
+            scope = resolve_sensitive_scope(
+                request.purpose, request.relationship, request.sensitive_consent
+            )
+            if not resolve_external_llm_sensitive_consent(scope, True):
+                console.print(
+                    "[yellow]Note: --external-ai-sensitive-consent only applies to a full-scope "
+                    "personal audit with sensitive consent; it is recorded as not granted.[/yellow]"
+                )
+        llm_note = f"LLM: {llm_name}" if llm_name else "LLM: none (deterministic only)"
         console.print(
             f"[bold]Researching[/bold] {request.target.kind.value} '{request.target.value}' "
-            f"with {provider_name} at depth '{request.depth.value}' "
+            f"with {provider_name}, {llm_note}, at depth '{request.depth.value}' "
             f"(sensitive consent: {'yes' if request.sensitive_consent else 'no'})."
         )
         try:
@@ -212,4 +302,5 @@ def research(
         if summary.status is SessionStatus.FAILED:
             fail(summary.error or "Research session failed.")
     finally:
-        runtime.close()
+        if runtime is not None:
+            runtime.close()

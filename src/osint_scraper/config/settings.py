@@ -78,6 +78,15 @@ class ResearchSettings(BaseModel):
     )
 
 
+class LlmSettings(BaseModel):
+    """Limits for optional LLM-assisted claim extraction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_input_chars: int = Field(default=12_000, ge=500, le=500_000)
+    max_claims_per_page: int = Field(default=25, ge=1, le=200)
+
+
 class ReportingSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -132,6 +141,7 @@ class AppConfig(BaseModel):
         default_factory=default_provider_settings
     )
     research: ResearchSettings = Field(default_factory=ResearchSettings)
+    llm: LlmSettings = Field(default_factory=LlmSettings)
     reporting: ReportingSettings = Field(default_factory=ReportingSettings)
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
 

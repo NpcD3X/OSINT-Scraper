@@ -48,6 +48,12 @@ dev = [
   "ruff>=0.6",
 ]
 
+[project.urls]
+Homepage = "https://github.com/NpcD3X/OSINT-Scraper"
+Repository = "https://github.com/NpcD3X/OSINT-Scraper"
+Issues = "https://github.com/NpcD3X/OSINT-Scraper/issues"
+Security = "https://github.com/NpcD3X/OSINT-Scraper/security/advisories/new"
+
 [project.scripts]
 osint-scraper = "osint_scraper.cli.app:main"
 

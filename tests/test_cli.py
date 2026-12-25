@@ -11,13 +11,13 @@ from typer.testing import CliRunner
 from osint_scraper.cli.app import app
 from osint_scraper.cli.commands import research as research_mod
 from osint_scraper.config.paths import AppPaths
-from osint_scraper.config.settings import AppConfig, save_config
+from osint_scraper.config.settings import AppConfig, load_config, save_config
 from osint_scraper.providers.base import SearchHit
 from osint_scraper.providers.extract.http import DirectHttpExtractor
 from osint_scraper.providers.search.mock import MockSearchProvider
 from osint_scraper.storage.database import Database
 from osint_scraper.storage.repository import Storage
-from tests.helpers import make_transport, resolver_for
+from tests.helpers import FakeLLMProvider, make_transport, resolver_for
 
 runner = CliRunner()
 
@@ -26,6 +26,64 @@ PAGE = (
     "<h1>Alice Example</h1><p>Alice Example works at Example Corp on research projects. "
     "You can reach her at alice@example.com or +44 20 7946 0958 for more information "
     "about the public project and its publications.</p></article></body></html>"
+)
+CLAIM_PAGE = (
+    "<html><head><title>Alice Example | Example Corp</title></head><body><article>"
+    "<h1>Alice Example</h1><p>Alice Example works at Example Corp as a research lead. "
+    "She joined Example Corp in 2021 and has published several papers on privacy.</p>"
+    "</article></body></html>"
+)
+CLAIMS_JSON = json.dumps(
+    {
+        "claims": [
+            {
+                "subject": "Alice Example",
+                "predicate": "works at",
+                "object": "Example Corp",
+                "category": "employment",
+                "quote": "Alice Example works at Example Corp",
+                "confidence": 0.95,
+            },
+            {
+                "subject": "Alice Example",
+                "predicate": "joined",
+                "object": "Example Corp in 2021",
+                "category": "employment",
+                "quote": "joined Example Corp in 2021",
+                "confidence": 0.8,
+            },
+            {
+                "subject": "Alice Example",
+                "predicate": "fabricated",
+                "object": "nothing",
+                "category": "other",
+                "quote": "Alice Example lives on the moon",
+                "confidence": 0.9,
+            },
+        ]
+    }
+)
+CLAIMS_JSON_PII = json.dumps(
+    {
+        "claims": [
+            {
+                "subject": "Alice Example",
+                "predicate": "works at",
+                "object": "Example Corp",
+                "category": "employment",
+                "quote": "Alice Example works at Example Corp",
+                "confidence": 0.95,
+            },
+            {
+                "subject": "Alice Example",
+                "predicate": "fabricated",
+                "object": "nothing",
+                "category": "other",
+                "quote": "Alice Example lives on the moon",
+                "confidence": 0.9,
+            },
+        ]
+    }
 )
 
 
@@ -371,3 +429,180 @@ def test_research_interactive_guided_flow(
     assert session.jurisdiction == "GDPR"
     findings_rows = storage.list_findings(session.id)
     assert findings_rows == []
+
+
+def _scripted_args(*extra: str) -> list[str]:
+    return [
+        "research",
+        "--target",
+        "Alice Example",
+        "--type",
+        "person",
+        "--purpose",
+        "personal_audit",
+        "--relationship",
+        "self",
+        "--depth",
+        "quick",
+        "--sensitive-consent",
+        "no",
+        *extra,
+    ]
+
+
+def test_research_invalid_llm_provider(cli_env: AppPaths, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-dummy-key")
+    result = runner.invoke(app, _scripted_args("--llm-provider", "nope"))
+    assert result.exit_code == 1
+    assert "Unknown provider" in _output(result)
+    result = runner.invoke(app, _scripted_args("--llm-provider", "http"))
+    assert result.exit_code == 1
+    assert "not an LLM provider" in _output(result)
+    result = runner.invoke(app, _scripted_args("--llm-provider", "ollama"))
+    assert result.exit_code == 1
+    assert "not ready" in _output(result)
+    assert "missing_model" in _output(result) or "no model configured" in _output(result)
+
+
+def _patch_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    page: str,
+    llm: FakeLLMProvider | None = None,
+    llm_name: str = "ollama",
+):
+    hits = [SearchHit(title="Alice Example", url="https://example.com/alice", snippet="Alice")]
+    transport, calls = make_transport({"https://example.com/alice": (200, "text/html", page)})
+    resolver = resolver_for()
+    monkeypatch.setattr(
+        research_mod,
+        "build_search_provider",
+        lambda name, config, secrets: MockSearchProvider(hits=hits),
+    )
+    monkeypatch.setattr(
+        research_mod,
+        "build_extraction_provider",
+        lambda name, config, secrets: DirectHttpExtractor(
+            config.research.http, resolver=resolver, transport=transport
+        ),
+    )
+    if llm is not None:
+        monkeypatch.setattr(
+            research_mod,
+            "build_llm_provider",
+            lambda name, config, secrets: llm,
+        )
+    return calls
+
+
+def test_research_cli_with_llm_claims(
+    cli_env: AppPaths, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = load_config(cli_env)
+    config.providers["ollama"].model = "fake-model"
+    save_config(config, cli_env)
+    fake_llm = FakeLLMProvider(
+        CLAIMS_JSON, name="ollama", external_egress=False, usage={"total_tokens": 19}
+    )
+    _patch_providers(monkeypatch, page=CLAIM_PAGE, llm=fake_llm)
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-dummy-key")
+
+    result = runner.invoke(app, _scripted_args("--llm-provider", "ollama"))
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "LLM: ollama" in text
+    assert "Findings" in text
+    assert "Alice Example — works at — Example Corp" in text
+    assert "Alice Example works at Example Corp" in text
+    assert "joined Example Corp in 2021" in text
+    assert "fake-model" not in text  # the model is not printed, only the provider name
+    assert fake_llm.closed is True
+
+    storage = _db(cli_env)
+    sessions = storage.list_sessions()
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session.llm_provider == "ollama"
+    assert session.summary["claims_extracted"] == 2
+    assert session.summary["claims_rejected"] == 1
+    assert session.summary["llm_calls"] == 1
+    findings = storage.list_findings(session.id)
+    assert len(findings) == 2
+    assert all(f.extraction_method == "llm" for f in findings)
+
+    json_out = tmp_path / "claims.json"
+    result = runner.invoke(
+        app, ["sessions", "report", session.id, "--format", "json", "--output", str(json_out)]
+    )
+    assert result.exit_code == 0
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    llm_findings = [f for f in payload["findings"] if f["extraction_method"] == "llm"]
+    assert len(llm_findings) == 2
+    assert {f["evidence_quote"] for f in llm_findings} == {
+        "Alice Example works at Example Corp",
+        "joined Example Corp in 2021",
+    }
+    assert payload["session"]["summary"]["llm_calls"] == 1
+
+
+def test_research_interactive_llm_selection_without_egress_consent_needed(
+    cli_env: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(cli_env)
+    config.providers["ollama"].model = "fake-model"
+    save_config(config, cli_env)
+    fake_llm = FakeLLMProvider(CLAIMS_JSON, name="ollama", external_egress=False)
+    _patch_providers(monkeypatch, page=CLAIM_PAGE, llm=fake_llm)
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-dummy-key")
+
+    # target, target, blank context, purpose, relationship, NO consent, quick,
+    # choose LLM 1 (ollama local), jurisdiction default
+    result = runner.invoke(app, ["research"], input="1\nAlice Example\n\n1\n1\n2\n1\n1\n\n")
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Use an LLM to extract evidence-quoted claims" in text
+    assert "LLM: ollama" in text
+    assert "Alice Example — works at — Example Corp" in text
+    storage = _db(cli_env)
+    session = storage.list_sessions()[0]
+    assert session.llm_provider == "ollama"
+    assert session.summary["claims_extracted"] == 2
+    assert len([f for f in storage.list_findings(session.id) if f.extraction_method == "llm"]) == 2
+
+
+def test_research_interactive_external_llm_asks_sensitive_egress_consent(
+    cli_env: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(cli_env)
+    config.providers["openrouter"].model = "vendor/fake-model"
+    save_config(config, cli_env)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-dummy-key")
+    fake_llm = FakeLLMProvider(
+        CLAIMS_JSON_PII, name="openrouter", external_egress=True, usage={"total_tokens": 23}
+    )
+    _patch_providers(monkeypatch, page=PAGE, llm=fake_llm)
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-dummy-key")
+
+    # target, target, blank context, purpose, relationship, YES consent, quick,
+    # choose LLM 1 (openrouter external), answer y to egress consent, jurisdiction
+    result = runner.invoke(
+        app, ["research"], input="1\nAlice Example\n\n1\n1\n1\n1\n1\ny\n\n"
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Allow sending stored page text that may contain sensitive values" in text
+    assert "External AI sensitive-data egress is enabled for this session only." in text
+    assert "alice@example.com" in text  # full-scope local terminal view
+    assert "LLM: openrouter" in text
+    storage = _db(cli_env)
+    session = storage.list_sessions()[0]
+    assert session.llm_provider == "openrouter"
+    assert session.summary["claims_extracted"] == 1
+    assert session.summary["claims_rejected"] == 1
+    assert session.summary["llm_calls"] == 1
+    assert session.summary["llm_pages_skipped_egress"] == 0
+    consent = storage.get_consent(session.id)
+    assert consent is not None
+    assert consent.external_llm_sensitive is True
+    assert len(fake_llm.calls) == 1
+    assert "alice@example.com" in fake_llm.calls[0]["messages"][1].content

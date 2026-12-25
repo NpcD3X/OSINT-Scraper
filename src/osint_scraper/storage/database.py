@@ -34,7 +34,27 @@ def _migration_001(connection: Connection) -> None:
     Base.metadata.create_all(connection)
 
 
-MIGRATIONS: list[Callable[[Connection], None]] = [_migration_001]
+def _existing_columns(connection: Connection, table: str) -> set[str]:
+    rows = connection.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+    return {str(row[1]) for row in rows}
+
+
+def _migration_002(connection: Connection) -> None:
+    """Add evidence/claim columns to findings (idempotent for fresh databases)."""
+    columns = _existing_columns(connection, "findings")
+    additions = {
+        "evidence_quote": "TEXT",
+        "extraction_method": "VARCHAR(32) NOT NULL DEFAULT 'sensitive_detector'",
+        "claim_subject": "VARCHAR(255)",
+        "claim_predicate": "VARCHAR(128)",
+        "claim_object": "TEXT",
+    }
+    for name, ddl in additions.items():
+        if name not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE findings ADD COLUMN {name} {ddl}")
+
+
+MIGRATIONS: list[Callable[[Connection], None]] = [_migration_001, _migration_002]
 SCHEMA_VERSION = len(MIGRATIONS)
 
 

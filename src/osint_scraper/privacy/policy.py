@@ -58,3 +58,28 @@ def may_store_raw_snapshot(scope: SensitiveScope, include_raw_snapshots: bool) -
 def export_includes_sensitive_by_default() -> bool:
     """Exports are redacted unless the user explicitly opts in per export."""
     return False
+
+
+def resolve_external_llm_sensitive_consent(
+    scope: SensitiveScope, requested: bool
+) -> bool:
+    """External-LLM consent for sensitive spans is only meaningful in full scope."""
+    return bool(requested and scope is SensitiveScope.FULL)
+
+
+def may_send_text_to_external_llm(
+    scope: SensitiveScope,
+    *,
+    external_llm_sensitive_consent: bool,
+) -> bool:
+    """Decide whether stored page text may be sent to an external LLM.
+
+    Outside full scope the stored text is already redacted, so the redacted
+    text may be sent. In full scope the stored text can contain raw sensitive
+    spans (and detectors may miss some), so *no* page text may be sent to an
+    external provider without explicit per-session consent. That consent is
+    itself only valid in full scope. Local providers do not use this check.
+    """
+    if scope is not SensitiveScope.FULL:
+        return True
+    return bool(external_llm_sensitive_consent)

@@ -66,6 +66,7 @@ class SessionRequest(BaseModel):
     relationship: SubjectRelationship = SubjectRelationship.SELF
     depth: Depth = Depth.STANDARD
     sensitive_consent: bool
+    external_llm_sensitive_consent: bool = False
     jurisdiction: str = "GDPR"
     search_provider: str | None = None
     llm_provider: str | None = None

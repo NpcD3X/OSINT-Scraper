@@ -77,6 +77,11 @@ def render_markdown(report: ReportData) -> str:
             "sources_failed",
             "sensitive_findings",
             "redactions",
+            "claims_extracted",
+            "claims_rejected",
+            "llm_calls",
+            "llm_errors",
+            "llm_pages_skipped_egress",
             "hit_limit",
         ):
             if key in summary:
@@ -111,7 +116,7 @@ def render_markdown(report: ReportData) -> str:
         lines.append("_No sources were examined._")
     lines.append("")
 
-    lines.append("## Sensitive findings")
+    lines.append("## Findings")
     lines.append("")
     if report.findings:
         if not report.include_sensitive and any(f.redacted for f in report.findings):
@@ -120,16 +125,19 @@ def render_markdown(report: ReportData) -> str:
                 "with a full-scope session to include them._"
             )
             lines.append("")
-        lines.append("| Category | Sensitivity | Text | Verification | Source |")
-        lines.append("| --- | --- | --- | --- | --- |")
+        lines.append(
+            "| Category | Sensitivity | Claim / text | Evidence quote | Verification | Method | Source |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
         for finding in report.findings:
             lines.append(
                 f"| {_cell(finding.category)} | {_cell(finding.sensitivity)} | "
-                f"{_cell(finding.text)} | {_cell(finding.verification_status)} | "
+                f"{_cell(finding.text)} | {_cell(finding.evidence_quote)} | "
+                f"{_cell(finding.verification_status)} | {_cell(finding.extraction_method)} | "
                 f"{_cell(finding.source_id)} |"
             )
     else:
-        lines.append("_No sensitive findings were recorded._")
+        lines.append("_No findings were recorded._")
     lines.append("")
 
     lines.append("## Notes and limitations")
@@ -145,6 +153,11 @@ def render_markdown(report: ReportData) -> str:
     lines.append(
         "- Findings are extracted automatically and should be checked against the linked "
         "source before being relied on."
+    )
+    lines.append(
+        "- LLM-extracted claims are accepted only when their quote exists verbatim in the "
+        "stored page text. Verification proves the quote exists, not that the claim is "
+        "true or complete; treat claims as machine-extracted leads."
     )
     lines.append("")
     return "\n".join(lines)

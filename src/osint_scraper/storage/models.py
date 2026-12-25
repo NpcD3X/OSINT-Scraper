@@ -138,10 +138,17 @@ class FindingRow(Base):
     category: Mapped[str] = mapped_column(String(40), nullable=False)
     sensitivity: Mapped[str] = mapped_column(String(20), nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_quote: Mapped[str | None] = mapped_column(Text, nullable=True)
     evidence_span_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
     evidence_span_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
     confidence: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
     verification_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    extraction_method: Mapped[str] = mapped_column(
+        String(32), default="sensitive_detector", server_default="sensitive_detector", nullable=False
+    )
+    claim_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    claim_predicate: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    claim_object: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )

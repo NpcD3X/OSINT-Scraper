@@ -67,8 +67,6 @@ def provider_status(
         )
     if info.requires_model and not settings.model:
         detail = f"no model configured (use `providers set-model {info.name} <model>`)"
-        if info.name == "openrouter" and key_source:
-            pass
         return ProviderStatus(
             info=info,
             status="missing_model",

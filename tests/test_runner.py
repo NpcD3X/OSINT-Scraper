@@ -177,7 +177,7 @@ async def test_run_without_consent_redacts_before_storage(
     markdown = render_markdown(report)
     assert "alice@example.com" not in markdown
     assert "https://blocked.example/private" in markdown
-    assert "No sensitive findings were recorded" in markdown
+    assert "No findings were recorded" in markdown
     payload = json.loads(render_json(report))
     assert payload["schema_version"] == "report-v1"
     assert payload["session"]["id"] == summary.session_id
@@ -217,6 +217,10 @@ async def test_run_with_full_consent_stores_findings_and_redacts_exports(
     assert {f.text for f in findings} >= {"alice@example.com"}
     assert all(f.sensitivity == "restricted" for f in findings)
     assert all(f.category == "sensitive_personal" for f in findings)
+    assert all(f.extraction_method == "sensitive_detector" for f in findings)
+    assert all(f.evidence_quote == f.text for f in findings)
+    assert summary.claims_extracted == 0
+    assert summary.llm_calls == 0
 
     redacted_report = build_report(storage, summary.session_id)
     redacted_md = render_markdown(redacted_report)

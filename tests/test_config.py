@@ -26,6 +26,8 @@ def test_defaults_have_expected_presets_and_providers() -> None:
     assert config.reporting.include_raw_snapshots is False
     assert config.budget.monthly_usd is None
     assert config.research.http.respect_robots is True
+    assert config.llm.max_input_chars == 12_000
+    assert config.llm.max_claims_per_page == 25
 
 
 def test_paths_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

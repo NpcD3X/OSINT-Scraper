@@ -101,8 +101,17 @@ def _ask_consent(console: Console, *, purpose: ResearchPurpose, relationship: Su
     return consent
 
 
-def guided_request(console: Console | None = None) -> SessionRequest:
-    """Run the full interactive first-run research flow."""
+def guided_request(
+    console: Console | None = None,
+    *,
+    llm_choices: Sequence[tuple[str, str, bool]] = (),
+) -> SessionRequest:
+    """Run the full interactive first-run research flow.
+
+    ``llm_choices`` is a sequence of ``(provider_name, label, external_egress)``
+    for LLM providers that are ready to use. When empty, no LLM is offered and
+    the session runs deterministic-only.
+    """
     console = console or Console()
     console.print(
         Panel(
@@ -147,6 +156,46 @@ def guided_request(console: Console | None = None) -> SessionRequest:
     consent = _ask_consent(console, purpose=purpose, relationship=relationship)
     depth = _menu(console, "Select research depth:", _DEPTH_MENU, default="2")
     assert isinstance(depth, Depth)
+    scope = resolve_sensitive_scope(purpose, relationship, consent)
+
+    llm_provider: str | None = None
+    external_llm_sensitive_consent = False
+    if llm_choices:
+        llm_entries: list[tuple[str, object, str]] = [
+            ("0", None, "No LLM — deterministic only (no claims extracted)")
+        ]
+        for index, (name, label, _is_external) in enumerate(llm_choices, start=1):
+            llm_entries.append((str(index), name, label))
+        selected = _menu(
+            console,
+            "Use an LLM to extract evidence-quoted claims from each page?",
+            llm_entries,
+            default="0",
+        )
+        if isinstance(selected, str):
+            llm_provider = selected
+            for name, _label, is_external in llm_choices:
+                if name == selected and is_external and scope.value == "full":
+                    answer = Prompt.ask(
+                        "Allow sending stored page text that may contain sensitive values to "
+                        "this EXTERNAL LLM provider? [y/N]",
+                        choices=["y", "n"],
+                        default="n",
+                        console=console,
+                    )
+                    external_llm_sensitive_consent = answer == "y"
+                    if external_llm_sensitive_consent:
+                        console.print(
+                            "[yellow]External AI sensitive-data egress is enabled for this "
+                            "session only.[/yellow]"
+                        )
+                    else:
+                        console.print(
+                            "[yellow]External LLM claim extraction will be skipped for this "
+                            "full-scope session unless you consent.[/yellow]"
+                        )
+                    break
+
     jurisdiction = Prompt.ask(
         "Legal context for consent notes", default="GDPR", console=console
     ).strip() or "GDPR"
@@ -156,5 +205,7 @@ def guided_request(console: Console | None = None) -> SessionRequest:
         relationship=relationship,
         depth=depth,
         sensitive_consent=consent,
+        external_llm_sensitive_consent=external_llm_sensitive_consent,
         jurisdiction=jurisdiction,
+        llm_provider=llm_provider,
     )

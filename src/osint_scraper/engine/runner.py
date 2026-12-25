@@ -23,16 +23,29 @@ from osint_scraper.domain.enums import (
     SourceStatus,
     VerificationStatus,
 )
-from osint_scraper.domain.models import SessionRequest, new_id, utcnow
+from osint_scraper.domain.models import SessionRequest, Target, new_id, utcnow
 from osint_scraper.engine.budget import RunBudget
 from osint_scraper.engine.queries import generate_queries
 from osint_scraper.errors import ConfigError
+from osint_scraper.extraction.claims import (
+    LLMClaimExtractor,
+    VerifiedClaim,
+    claim_sensitivity,
+    claim_summary_text,
+)
 from osint_scraper.privacy.policy import (
     POLICY_PROFILE,
+    may_send_text_to_external_llm,
     may_store_raw_snapshot,
+    resolve_external_llm_sensitive_consent,
     resolve_sensitive_scope,
 )
-from osint_scraper.providers.base import ExtractionProvider, SearchHit, SearchProvider
+from osint_scraper.providers.base import (
+    ExtractionProvider,
+    LLMProvider,
+    SearchHit,
+    SearchProvider,
+)
 from osint_scraper.providers.errors import (
     ProviderAuthError,
     ProviderError,
@@ -66,12 +79,17 @@ class RunSummary:
     sources_failed: int
     sensitive_findings: int
     redactions: int
-    hit_limit: bool
+    claims_extracted: int = 0
+    claims_rejected: int = 0
+    llm_calls: int = 0
+    llm_errors: int = 0
+    llm_pages_skipped_egress: int = 0
+    hit_limit: bool = False
     error: str | None = None
 
 
 class ResearchRunner:
-    """Execute one research session against a search + extraction provider."""
+    """Execute one research session against search/extraction/LLM providers."""
 
     def __init__(
         self,
@@ -81,12 +99,21 @@ class ResearchRunner:
         config: AppConfig,
         search_provider: SearchProvider,
         extraction_provider: ExtractionProvider,
+        llm_provider: LLMProvider | None = None,
     ) -> None:
         self._storage = storage
         self._blobs = blobs
         self._config = config
         self._search = search_provider
         self._extractor = extraction_provider
+        self._llm_provider = llm_provider
+        self._claim_extractor: LLMClaimExtractor | None = None
+        if llm_provider is not None:
+            self._claim_extractor = LLMClaimExtractor(
+                llm_provider,
+                max_input_chars=config.llm.max_input_chars,
+                max_claims=config.llm.max_claims_per_page,
+            )
 
     def _log_call(
         self,
@@ -113,13 +140,109 @@ class ResearchRunner:
             )
         )
 
+    async def _extract_claims(
+        self,
+        *,
+        session_id: str,
+        source_id: str,
+        stored_text: str,
+        target: Target,
+        scope: SensitiveScope,
+        external_llm_sensitive: bool,
+        stats: dict[str, int],
+    ) -> None:
+        if self._claim_extractor is None or self._llm_provider is None:
+            return
+        provider_name = self._llm_provider.info.name
+        if self._llm_provider.info.external_egress and not may_send_text_to_external_llm(
+            scope,
+            external_llm_sensitive_consent=external_llm_sensitive,
+        ):
+            stats["llm_pages_skipped_egress"] += 1
+            logger.info(
+                "Skipped external LLM extraction for source %s: full-scope session "
+                "without external-AI consent",
+                source_id,
+            )
+            return
+
+        started = time.monotonic()
+        try:
+            result = await self._claim_extractor.extract(stored_text, target)
+        except Exception as exc:  # optional feature must not abort a run
+            latency_ms = int((time.monotonic() - started) * 1000)
+            stats["llm_errors"] += 1
+            self._log_call(
+                session_id=session_id,
+                provider=provider_name,
+                kind=ProviderKind.LLM,
+                status="failed",
+                latency_ms=latency_ms,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            logger.exception("Unexpected LLM claim extraction error for source %s", source_id)
+            return
+        latency_ms = int((time.monotonic() - started) * 1000)
+        total_tokens = result.usage.get("total_tokens")
+        units = float(total_tokens) if isinstance(total_tokens, int) else None
+        if result.error is not None:
+            stats["llm_errors"] += 1
+            self._log_call(
+                session_id=session_id,
+                provider=provider_name,
+                kind=ProviderKind.LLM,
+                status="failed",
+                latency_ms=latency_ms,
+                units=units,
+                error=result.error,
+            )
+            return
+        stats["llm_calls"] += 1
+        stats["claims_rejected"] += result.rejected_count
+        self._log_call(
+            session_id=session_id,
+            provider=provider_name,
+            kind=ProviderKind.LLM,
+            status="ok",
+            latency_ms=latency_ms,
+            units=units,
+        )
+        for claim in result.claims:
+            self._store_claim_finding(session_id, source_id, claim)
+            stats["claims_extracted"] += 1
+
+    def _store_claim_finding(
+        self, session_id: str, source_id: str, claim: VerifiedClaim
+    ) -> None:
+        self._storage.add_finding(
+            FindingRow(
+                id=new_id("fnd"),
+                session_id=session_id,
+                source_id=source_id,
+                category=claim.category,
+                sensitivity=claim_sensitivity(claim.category).value,
+                text=claim_summary_text(claim),
+                evidence_quote=claim.quote,
+                evidence_span_start=claim.span_start,
+                evidence_span_end=claim.span_end,
+                confidence=claim.confidence,
+                verification_status=VerificationStatus.DIRECTLY_SUPPORTED.value,
+                extraction_method="llm",
+                claim_subject=claim.subject,
+                claim_predicate=claim.predicate,
+                claim_object=claim.object,
+            )
+        )
+
     async def _process_hit(
         self,
         *,
         session_id: str,
         hit: SearchHit,
         canonical_url: str,
+        target: Target,
         scope: SensitiveScope,
+        external_llm_sensitive: bool,
         stats: dict[str, int],
     ) -> None:
         source_id = new_id("src")
@@ -231,6 +354,16 @@ class ResearchRunner:
                 self._store_sensitive_finding(session_id, source_id, detection)
                 stats["sensitive_findings"] += 1
 
+        await self._extract_claims(
+            session_id=session_id,
+            source_id=source_id,
+            stored_text=stored_text,
+            target=target,
+            scope=scope,
+            external_llm_sensitive=external_llm_sensitive,
+            stats=stats,
+        )
+
         logger.info(
             "Extracted %s (%d chars, %d sensitive detections)",
             hit.url,
@@ -249,16 +382,21 @@ class ResearchRunner:
                 category=FindingCategory.SENSITIVE_PERSONAL.value,
                 sensitivity=Sensitivity.RESTRICTED.value,
                 text=detection.value,
+                evidence_quote=detection.value,
                 evidence_span_start=detection.start,
                 evidence_span_end=detection.end,
                 confidence=1.0,
                 verification_status=VerificationStatus.DIRECTLY_SUPPORTED.value,
+                extraction_method="sensitive_detector",
             )
         )
 
     async def run(self, request: SessionRequest) -> RunSummary:
         scope = resolve_sensitive_scope(
             request.purpose, request.relationship, request.sensitive_consent
+        )
+        external_llm_sensitive = resolve_external_llm_sensitive_consent(
+            scope, request.external_llm_sensitive_consent
         )
         preset = self._config.research.depth_presets.get(request.depth.value)
         if preset is None:
@@ -267,6 +405,9 @@ class ResearchRunner:
         session_id = new_id("ses")
         created_at = utcnow()
         search_provider_name = self._search.info.name
+        llm_provider_name = (
+            self._llm_provider.info.name if self._llm_provider is not None else None
+        )
         planned = generate_queries(
             request.target,
             request.depth,
@@ -283,6 +424,11 @@ class ResearchRunner:
             "sources_failed": 0,
             "sensitive_findings": 0,
             "redactions": 0,
+            "claims_extracted": 0,
+            "claims_rejected": 0,
+            "llm_calls": 0,
+            "llm_errors": 0,
+            "llm_pages_skipped_egress": 0,
         }
         hit_limit = False
         had_query_errors = False
@@ -301,7 +447,7 @@ class ResearchRunner:
             sensitive_scope=scope.value,
             jurisdiction=request.jurisdiction,
             search_provider=search_provider_name,
-            llm_provider=request.llm_provider,
+            llm_provider=llm_provider_name or request.llm_provider,
             status=SessionStatus.RUNNING.value,
             config_snapshot=self._config.model_dump(mode="json"),
             budget_snapshot=dict(budget.snapshot()),
@@ -316,7 +462,7 @@ class ResearchRunner:
                 session_id=session_id,
                 sensitive_discovery=request.sensitive_consent,
                 scope=scope.value,
-                external_llm_sensitive=False,
+                external_llm_sensitive=external_llm_sensitive,
                 jurisdiction=request.jurisdiction,
                 policy_profile=POLICY_PROFILE,
             )
@@ -333,6 +479,8 @@ class ResearchRunner:
                 "sensitive_scope": scope.value,
                 "policy_profile": POLICY_PROFILE,
                 "search_provider": search_provider_name,
+                "llm_provider": llm_provider_name,
+                "external_llm_sensitive": external_llm_sensitive,
             },
         )
         logger.info(
@@ -426,7 +574,9 @@ class ResearchRunner:
                         session_id=session_id,
                         hit=hit,
                         canonical_url=canonical_url,
+                        target=request.target,
                         scope=scope,
+                        external_llm_sensitive=external_llm_sensitive,
                         stats=stats,
                     )
                 if page_budget_exhausted:
@@ -465,6 +615,11 @@ class ResearchRunner:
             sources_failed=stats["sources_failed"],
             sensitive_findings=stats["sensitive_findings"],
             redactions=stats["redactions"],
+            claims_extracted=stats["claims_extracted"],
+            claims_rejected=stats["claims_rejected"],
+            llm_calls=stats["llm_calls"],
+            llm_errors=stats["llm_errors"],
+            llm_pages_skipped_egress=stats["llm_pages_skipped_egress"],
             hit_limit=hit_limit,
             error=error_message,
         )
@@ -489,6 +644,10 @@ class ResearchRunner:
                 "sources_extracted": stats["sources_extracted"],
                 "sensitive_findings": stats["sensitive_findings"],
                 "redactions": stats["redactions"],
+                "claims_extracted": stats["claims_extracted"],
+                "claims_rejected": stats["claims_rejected"],
+                "llm_calls": stats["llm_calls"],
+                "llm_errors": stats["llm_errors"],
                 "hit_limit": hit_limit,
             },
         )
