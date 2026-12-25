@@ -350,7 +350,13 @@ class LLMClaimExtractor:
     def provider_name(self) -> str:
         return self._llm.info.name
 
-    async def extract(self, text: str, target: Target) -> ClaimExtractionResult:
+    async def extract(
+        self,
+        text: str,
+        target: Target,
+        *,
+        propagate_provider_errors: bool = False,
+    ) -> ClaimExtractionResult:
         window = text[: self._max_input_chars]
         if not window.strip():
             return ClaimExtractionResult()
@@ -358,6 +364,8 @@ class LLMClaimExtractor:
         try:
             response = await self._llm.complete(messages, json_schema=CLAIM_JSON_SCHEMA)
         except ProviderError as exc:
+            if propagate_provider_errors:
+                raise
             logger.warning("LLM claim extraction provider error: %s", exc)
             return ClaimExtractionResult(error=str(exc))
         try:

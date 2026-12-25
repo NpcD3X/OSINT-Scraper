@@ -14,9 +14,11 @@ from osint_scraper.providers.errors import (
     ProviderAuthError,
     ProviderBadResponseError,
     ProviderNotConfiguredError,
+    ProviderQuotaError,
     ProviderRateLimitedError,
     ProviderTransientError,
 )
+from osint_scraper.providers.resilience import parse_retry_after
 
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 
@@ -71,14 +73,19 @@ class OpenRouterProvider:
         status = response.status_code
         if status < 400:
             return
+        retry_after = parse_retry_after(response.headers.get("retry-after"))
         if status in (401, 403):
             raise ProviderAuthError(f"OpenRouter rejected the API key (HTTP {status}).")
         if status == 402:
-            raise ProviderRateLimitedError("OpenRouter reports insufficient credits (HTTP 402).")
+            raise ProviderQuotaError("OpenRouter reports insufficient credits (HTTP 402).")
         if status == 429:
-            raise ProviderRateLimitedError("OpenRouter rate limit reached (HTTP 429).")
+            raise ProviderRateLimitedError(
+                "OpenRouter rate limit reached (HTTP 429).", retry_after=retry_after
+            )
         if status >= 500 or status == 408:
-            raise ProviderTransientError(f"OpenRouter server error (HTTP {status}).")
+            raise ProviderTransientError(
+                f"OpenRouter server error (HTTP {status}).", retry_after=retry_after
+            )
         raise ProviderBadResponseError(f"OpenRouter request rejected (HTTP {status}).")
 
     async def complete(

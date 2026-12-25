@@ -25,6 +25,7 @@ from osint_scraper.providers.errors import (
     ProviderRateLimitedError,
     ProviderTransientError,
 )
+from osint_scraper.providers.resilience import parse_retry_after
 
 DEFAULT_BASE_URL = "https://api.tavily.com"
 
@@ -69,12 +70,17 @@ class TavilySearchProvider:
         status = response.status_code
         if status < 400:
             return
+        retry_after = parse_retry_after(response.headers.get("retry-after"))
         if status in (401, 403):
             raise ProviderAuthError(f"Tavily rejected the API key (HTTP {status}).")
         if status == 429:
-            raise ProviderRateLimitedError("Tavily rate limit reached (HTTP 429).")
+            raise ProviderRateLimitedError(
+                "Tavily rate limit reached (HTTP 429).", retry_after=retry_after
+            )
         if status >= 500 or status == 408:
-            raise ProviderTransientError(f"Tavily server error (HTTP {status}).")
+            raise ProviderTransientError(
+                f"Tavily server error (HTTP {status}).", retry_after=retry_after
+            )
         raise ProviderBadResponseError(f"Tavily request rejected (HTTP {status}).")
 
     async def search(

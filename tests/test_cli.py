@@ -545,6 +545,56 @@ def test_research_cli_with_llm_claims(
     assert payload["session"]["summary"]["llm_calls"] == 1
 
 
+def test_research_cli_uses_configured_search_fallback(
+    cli_env: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(cli_env)
+    config.research.search_fallback = ["backup"]
+    config.research.retry.max_attempts = 1
+    config.research.retry.base_delay_seconds = 0.0
+    save_config(config, cli_env)
+
+    class _PrimaryFail(MockSearchProvider):
+        def __init__(self) -> None:
+            super().__init__(hits=[])
+            self.calls = 0
+
+        async def search(self, query, *, max_results=5, options=None):
+            self.calls += 1
+            from osint_scraper.providers.errors import ProviderTransientError
+
+            raise ProviderTransientError("primary down")
+
+    primary = _PrimaryFail()
+    hits = [SearchHit(title="Alice Example", url="https://example.com/alice")]
+    backup = MockSearchProvider(hits=hits)
+
+    _patch_providers(monkeypatch, page=CLAIM_PAGE)
+    monkeypatch.setattr(
+        research_mod,
+        "build_search_provider",
+        lambda name, config, secrets: primary if name == "tavily" else backup,
+    )
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-dummy-key")
+
+    result = runner.invoke(app, _scripted_args())
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "OSINT research report" in text
+    assert "Sources examined" in text
+    assert primary.calls == 4
+    storage = _db(cli_env)
+    session = storage.list_sessions()[0]
+    assert session.status == "completed"
+    assert session.summary["sources_extracted"] == 1
+    queries = storage.list_queries(session.id)
+    assert all(q.status == "done" for q in queries)
+    assert all(q.provider == "mock" for q in queries)
+    calls = storage.list_provider_calls(session.id)
+    assert len([c for c in calls if c.provider == "mock" and c.kind == "search" and c.status == "ok"]) == 4
+    assert len([c for c in calls if c.provider == "mock" and c.status == "failed"]) == 4
+
+
 def test_research_interactive_llm_selection_without_egress_consent_needed(
     cli_env: AppPaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:

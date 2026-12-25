@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -179,6 +180,29 @@ def test_blob_store_integrity_errors(blobs: BlobStore) -> None:
         blobs.get_text("../../etc/passwd")
     with pytest.raises(StorageError):
         blobs.get_text("0" * 64)
+
+
+def test_monthly_cost_usd_only_counts_current_month(storage: Storage) -> None:
+    rows = [
+        ("cal_old", 5.0, datetime(2026, 11, 30, 23, 59, tzinfo=UTC)),
+        ("cal_start", 2.5, datetime(2026, 12, 1, 0, 0, tzinfo=UTC)),
+        ("cal_none", None, datetime(2026, 12, 2, tzinfo=UTC)),
+        ("cal_later", 1.0, datetime(2026, 12, 20, tzinfo=UTC)),
+    ]
+    for call_id, cost, created_at in rows:
+        storage.add_provider_call(
+            ProviderCallRow(
+                id=call_id,
+                session_id=None,
+                provider="tavily",
+                kind="search",
+                status="ok",
+                cost_usd=cost,
+                created_at=created_at,
+            )
+        )
+    assert storage.monthly_cost_usd(now=datetime(2026, 12, 25, tzinfo=UTC)) == pytest.approx(3.5)
+    assert storage.monthly_cost_usd(now=datetime(2026, 11, 15, tzinfo=UTC)) == pytest.approx(5.0)
 
 
 def test_migration_002_upgrades_v1_findings_table(tmp_path: Path) -> None:

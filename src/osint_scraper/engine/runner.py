@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Research runner: bounded search -> extract -> store pipeline (v0.1 slice)."""
+"""Research runner: bounded, resilient search -> extract -> claims pipeline."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import random
 import time
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any
+from functools import partial
+from typing import Any, TypeVar
 
-from osint_scraper.config.settings import AppConfig
+from osint_scraper.config.settings import AppConfig, ProviderPricing
 from osint_scraper.content.canonical import canonicalize_url, registered_domain
 from osint_scraper.content.detectors.pii import Detection, detect_pii, redact_detections
 from osint_scraper.content.extract import ExtractionError
 from osint_scraper.content.fetcher import FetchBlocked, FetchFailed, FetchUnsupported
+from osint_scraper.costs import compute_call_cost, pricing_configured
 from osint_scraper.domain.enums import (
     FindingCategory,
     ProviderKind,
@@ -45,12 +50,17 @@ from osint_scraper.providers.base import (
     LLMProvider,
     SearchHit,
     SearchProvider,
+    SearchResponse,
 )
 from osint_scraper.providers.errors import (
     ProviderAuthError,
+    ProviderCircuitOpenError,
     ProviderError,
     ProviderQuotaError,
+    ProviderRateLimitedError,
+    ProviderTransientError,
 )
+from osint_scraper.providers.resilience import CircuitBreaker, compute_backoff_delay
 from osint_scraper.storage.blobs import BlobStore
 from osint_scraper.storage.models import (
     ConsentRow,
@@ -63,6 +73,10 @@ from osint_scraper.storage.models import (
 from osint_scraper.storage.repository import Storage
 
 logger = logging.getLogger("osint_scraper.engine")
+
+T = TypeVar("T")
+SleepFn = Callable[[float], Awaitable[None]]
+RandomFn = Callable[[], float]
 
 
 @dataclass(frozen=True)
@@ -84,6 +98,12 @@ class RunSummary:
     llm_calls: int = 0
     llm_errors: int = 0
     llm_pages_skipped_egress: int = 0
+    llm_skipped_budget: int = 0
+    cost_usd: float = 0.0
+    max_cost_usd: float | None = None
+    cost_unknown_calls: int = 0
+    cost_limit_reached: bool = False
+    cost_warnings: tuple[str, ...] = ()
     hit_limit: bool = False
     error: str | None = None
 
@@ -100,13 +120,20 @@ class ResearchRunner:
         search_provider: SearchProvider,
         extraction_provider: ExtractionProvider,
         llm_provider: LLMProvider | None = None,
+        fallback_search_providers: Sequence[SearchProvider] = (),
+        sleep: SleepFn | None = None,
+        rng: RandomFn | None = None,
     ) -> None:
         self._storage = storage
         self._blobs = blobs
         self._config = config
         self._search = search_provider
+        self._fallback_search_providers = list(fallback_search_providers)
         self._extractor = extraction_provider
         self._llm_provider = llm_provider
+        self._sleep: SleepFn = sleep if sleep is not None else asyncio.sleep
+        self._rng: RandomFn = rng if rng is not None else random.random
+        self._breakers: dict[str, CircuitBreaker] = {}
         self._claim_extractor: LLMClaimExtractor | None = None
         if llm_provider is not None:
             self._claim_extractor = LLMClaimExtractor(
@@ -114,6 +141,23 @@ class ResearchRunner:
                 max_input_chars=config.llm.max_input_chars,
                 max_claims=config.llm.max_claims_per_page,
             )
+
+    # -- pricing / call logging -------------------------------------------------
+    def _pricing(self, provider_name: str) -> ProviderPricing:
+        settings = self._config.providers.get(provider_name)
+        return settings.pricing if settings is not None else ProviderPricing()
+
+    def _breaker(self, kind: ProviderKind, provider_name: str) -> CircuitBreaker:
+        key = f"{kind.value}:{provider_name}"
+        breaker = self._breakers.get(key)
+        if breaker is None:
+            retry = self._config.research.retry
+            breaker = CircuitBreaker(
+                failure_threshold=retry.circuit_failure_threshold,
+                cooldown_seconds=retry.circuit_cooldown_seconds,
+            )
+            self._breakers[key] = breaker
+        return breaker
 
     def _log_call(
         self,
@@ -124,6 +168,7 @@ class ResearchRunner:
         status: str,
         latency_ms: int | None = None,
         units: float | None = None,
+        cost_usd: float | None = None,
         error: str | None = None,
     ) -> None:
         self._storage.add_provider_call(
@@ -134,12 +179,111 @@ class ResearchRunner:
                 kind=kind.value,
                 status=status,
                 latency_ms=latency_ms,
-                cost_usd=None,
+                cost_usd=cost_usd,
                 units=units,
                 error=error,
             )
         )
 
+    async def _call_provider(
+        self,
+        *,
+        session_id: str,
+        provider_name: str,
+        kind: ProviderKind,
+        operation: Callable[[], Awaitable[T]],
+    ) -> tuple[T, int]:
+        """Run one provider operation with retries, backoff and a circuit breaker.
+
+        Every failed retryable attempt is logged as a failed ``provider_calls``
+        row. Successful calls are logged by the caller (which knows units/cost).
+        """
+        breaker = self._breaker(kind, provider_name)
+        policy = self._config.research.retry
+        attempts = 0
+        while True:
+            if not breaker.allow_request():
+                raise ProviderCircuitOpenError(
+                    f"Circuit breaker open for {provider_name}."
+                )
+            attempts += 1
+            started = time.monotonic()
+            try:
+                result = await operation()
+            except ProviderError as exc:
+                latency_ms = int((time.monotonic() - started) * 1000)
+                retryable = isinstance(
+                    exc, (ProviderTransientError, ProviderRateLimitedError)
+                )
+                if retryable:
+                    breaker.record_failure()
+                self._log_call(
+                    session_id=session_id,
+                    provider=provider_name,
+                    kind=kind,
+                    status="failed",
+                    latency_ms=latency_ms,
+                    error=str(exc),
+                )
+                if not retryable:
+                    raise
+                if breaker.is_open:
+                    raise ProviderCircuitOpenError(
+                        f"Circuit breaker opened for {provider_name} after repeated failures."
+                    ) from exc
+                if attempts >= policy.max_attempts:
+                    raise
+                delay = compute_backoff_delay(
+                    attempts,
+                    policy,
+                    rand=self._rng,
+                    retry_after=getattr(exc, "retry_after", None),
+                )
+                logger.info(
+                    "Retrying %s call to %s after attempt %d/%d in %.2fs: %s",
+                    kind.value,
+                    provider_name,
+                    attempts,
+                    policy.max_attempts,
+                    delay,
+                    exc,
+                )
+                await self._sleep(delay)
+            else:
+                breaker.record_success()
+                latency_ms = int((time.monotonic() - started) * 1000)
+                return result, latency_ms
+
+    async def _search_with_fallback(
+        self,
+        *,
+        session_id: str,
+        query: str,
+        max_results: int,
+    ) -> tuple[SearchResponse, int, str]:
+        """Try the primary search provider, then configured fallbacks."""
+        providers = [self._search, *self._fallback_search_providers]
+        last_error: ProviderError | None = None
+        for provider in providers:
+            name = provider.info.name
+            try:
+                response, latency_ms = await self._call_provider(
+                    session_id=session_id,
+                    provider_name=name,
+                    kind=ProviderKind.SEARCH,
+                    operation=partial(provider.search, query, max_results=max_results),
+                )
+            except ProviderError as exc:
+                last_error = exc
+                if len(providers) > 1:
+                    logger.warning("Search provider %s failed: %s", name, exc)
+                continue
+            return response, latency_ms, name
+        if last_error is not None:
+            raise last_error
+        raise ProviderError("No search providers are configured.")  # pragma: no cover
+
+    # -- claim extraction ---------------------------------------------------------
     async def _extract_claims(
         self,
         *,
@@ -149,14 +293,14 @@ class ResearchRunner:
         target: Target,
         scope: SensitiveScope,
         external_llm_sensitive: bool,
+        budget: RunBudget,
         stats: dict[str, int],
     ) -> None:
         if self._claim_extractor is None or self._llm_provider is None:
             return
         provider_name = self._llm_provider.info.name
         if self._llm_provider.info.external_egress and not may_send_text_to_external_llm(
-            scope,
-            external_llm_sensitive_consent=external_llm_sensitive,
+            scope, external_llm_sensitive_consent=external_llm_sensitive
         ):
             stats["llm_pages_skipped_egress"] += 1
             logger.info(
@@ -165,10 +309,31 @@ class ResearchRunner:
                 source_id,
             )
             return
+        if budget.cost_cap_reached:
+            stats["llm_skipped_budget"] += 1
+            logger.info(
+                "Skipped LLM extraction for source %s: cost cap reached", source_id
+            )
+            return
 
+        extractor = self._claim_extractor
         started = time.monotonic()
         try:
-            result = await self._claim_extractor.extract(stored_text, target)
+            result, latency_ms = await self._call_provider(
+                session_id=session_id,
+                provider_name=provider_name,
+                kind=ProviderKind.LLM,
+                operation=lambda: extractor.extract(
+                    stored_text, target, propagate_provider_errors=True
+                ),
+            )
+        except ProviderError as exc:
+            # Failed attempts were already logged by _call_provider.
+            stats["llm_errors"] += 1
+            logger.warning(
+                "LLM claim extraction failed for source %s: %s", source_id, exc
+            )
+            return
         except Exception as exc:  # optional feature must not abort a run
             latency_ms = int((time.monotonic() - started) * 1000)
             stats["llm_errors"] += 1
@@ -180,9 +345,11 @@ class ResearchRunner:
                 latency_ms=latency_ms,
                 error=f"{type(exc).__name__}: {exc}",
             )
-            logger.exception("Unexpected LLM claim extraction error for source %s", source_id)
+            logger.exception(
+                "Unexpected LLM claim extraction error for source %s", source_id
+            )
             return
-        latency_ms = int((time.monotonic() - started) * 1000)
+
         total_tokens = result.usage.get("total_tokens")
         units = float(total_tokens) if isinstance(total_tokens, int) else None
         if result.error is not None:
@@ -197,6 +364,13 @@ class ResearchRunner:
                 error=result.error,
             )
             return
+        cost = compute_call_cost(
+            self._pricing(provider_name),
+            ProviderKind.LLM,
+            units=units,
+            usage=result.usage,
+        )
+        budget.record_cost(cost)
         stats["llm_calls"] += 1
         stats["claims_rejected"] += result.rejected_count
         self._log_call(
@@ -206,6 +380,7 @@ class ResearchRunner:
             status="ok",
             latency_ms=latency_ms,
             units=units,
+            cost_usd=cost,
         )
         for claim in result.claims:
             self._store_claim_finding(session_id, source_id, claim)
@@ -234,6 +409,32 @@ class ResearchRunner:
             )
         )
 
+    # -- page processing ------------------------------------------------------------
+    async def _run_page_task(
+        self,
+        *,
+        semaphore: asyncio.Semaphore,
+        session_id: str,
+        hit: SearchHit,
+        canonical_url: str,
+        target: Target,
+        scope: SensitiveScope,
+        external_llm_sensitive: bool,
+        budget: RunBudget,
+        stats: dict[str, int],
+    ) -> None:
+        async with semaphore:
+            await self._process_hit(
+                session_id=session_id,
+                hit=hit,
+                canonical_url=canonical_url,
+                target=target,
+                scope=scope,
+                external_llm_sensitive=external_llm_sensitive,
+                budget=budget,
+                stats=stats,
+            )
+
     async def _process_hit(
         self,
         *,
@@ -243,6 +444,7 @@ class ResearchRunner:
         target: Target,
         scope: SensitiveScope,
         external_llm_sensitive: bool,
+        budget: RunBudget,
         stats: dict[str, int],
     ) -> None:
         source_id = new_id("src")
@@ -258,11 +460,14 @@ class ResearchRunner:
 
         def source_row(**fields: Any) -> SourceRow:
             return SourceRow(**{**base_kwargs, **fields})
+
         try:
             document = await self._extractor.extract(hit.url)
         except FetchBlocked as exc:
             status = (
-                SourceStatus.BLOCKED_ROBOTS if exc.kind == "robots" else SourceStatus.BLOCKED_POLICY
+                SourceStatus.BLOCKED_ROBOTS
+                if exc.kind == "robots"
+                else SourceStatus.BLOCKED_POLICY
             )
             if status is SourceStatus.BLOCKED_ROBOTS:
                 stats["sources_blocked_robots"] += 1
@@ -361,6 +566,7 @@ class ResearchRunner:
             target=target,
             scope=scope,
             external_llm_sensitive=external_llm_sensitive,
+            budget=budget,
             stats=stats,
         )
 
@@ -391,6 +597,45 @@ class ResearchRunner:
             )
         )
 
+    # -- run lifecycle ----------------------------------------------------------------
+    def _effective_cost_cap(self) -> tuple[float | None, list[str]]:
+        per_run = self._config.budget.per_run_usd
+        monthly = self._config.budget.monthly_usd
+        warnings: list[str] = []
+        effective = per_run
+        if monthly is not None:
+            month_spent = self._storage.monthly_cost_usd()
+            remaining = max(0.0, monthly - month_spent)
+            if remaining <= 0:
+                warnings.append(
+                    f"Monthly budget cap (${monthly:.2f}) is already exhausted for this "
+                    f"UTC month (${month_spent:.2f} recorded); no further paid provider "
+                    "calls will be scheduled."
+                )
+            effective = remaining if effective is None else min(effective, remaining)
+        if effective is not None:
+            effective = round(max(0.0, effective), 8)
+            search_names: list[str] = [self._search.info.name]
+            for fallback in self._fallback_search_providers:
+                if fallback.info.name not in search_names:
+                    search_names.append(fallback.info.name)
+            for name in search_names:
+                if not pricing_configured(self._pricing(name), ProviderKind.SEARCH):
+                    warnings.append(
+                        f"Cost cap is configured but pricing is not set for search "
+                        f"provider '{name}'; its calls are recorded as cost-unknown and "
+                        "cannot be stopped by the cap."
+                    )
+            if self._llm_provider is not None:
+                llm_name = self._llm_provider.info.name
+                if not pricing_configured(self._pricing(llm_name), ProviderKind.LLM):
+                    warnings.append(
+                        f"Cost cap is configured but pricing is not set for LLM provider "
+                        f"'{llm_name}'; its calls are recorded as cost-unknown and cannot "
+                        "be stopped by the cap."
+                    )
+        return effective, warnings
+
     async def run(self, request: SessionRequest) -> RunSummary:
         scope = resolve_sensitive_scope(
             request.purpose, request.relationship, request.sensitive_consent
@@ -401,7 +646,8 @@ class ResearchRunner:
         preset = self._config.research.depth_presets.get(request.depth.value)
         if preset is None:
             raise ConfigError(f"No depth preset configured for {request.depth.value!r}.")
-        budget = RunBudget.from_preset(preset)
+        effective_cost_cap, cost_warnings = self._effective_cost_cap()
+        budget = RunBudget.from_preset(preset, max_cost_usd=effective_cost_cap)
         session_id = new_id("ses")
         created_at = utcnow()
         search_provider_name = self._search.info.name
@@ -429,6 +675,7 @@ class ResearchRunner:
             "llm_calls": 0,
             "llm_errors": 0,
             "llm_pages_skipped_egress": 0,
+            "llm_skipped_budget": 0,
         }
         hit_limit = False
         had_query_errors = False
@@ -479,23 +726,34 @@ class ResearchRunner:
                 "sensitive_scope": scope.value,
                 "policy_profile": POLICY_PROFILE,
                 "search_provider": search_provider_name,
+                "fallback_search_providers": [
+                    p.info.name for p in self._fallback_search_providers
+                ],
                 "llm_provider": llm_provider_name,
                 "external_llm_sensitive": external_llm_sensitive,
+                "cost_cap_usd": effective_cost_cap,
             },
         )
         logger.info(
-            "Session %s started (%s/%s, depth=%s, scope=%s, provider=%s)",
+            "Session %s started (%s/%s, depth=%s, scope=%s, search=%s, llm=%s)",
             session_id,
             request.target.kind.value,
             request.purpose.value,
             request.depth.value,
             scope.value,
             search_provider_name,
+            llm_provider_name or "none",
         )
 
         seen_canonical: set[str] = set()
+        cost_limit_reached = False
+        semaphore = asyncio.Semaphore(self._config.research.concurrency)
         try:
             for planned_query in planned:
+                if budget.cost_cap_reached:
+                    cost_limit_reached = True
+                    hit_limit = True
+                    break
                 if not budget.can_query():
                     hit_limit = True
                     break
@@ -512,22 +770,16 @@ class ResearchRunner:
                         provider=search_provider_name,
                     )
                 )
-                started = time.monotonic()
                 try:
-                    response = await self._search.search(
-                        planned_query.text, max_results=preset.max_results_per_query
+                    response, search_latency_ms, used_provider = (
+                        await self._search_with_fallback(
+                            session_id=session_id,
+                            query=planned_query.text,
+                            max_results=preset.max_results_per_query,
+                        )
                     )
                 except ProviderError as exc:
-                    latency_ms = int((time.monotonic() - started) * 1000)
                     had_query_errors = True
-                    self._log_call(
-                        session_id=session_id,
-                        provider=search_provider_name,
-                        kind=ProviderKind.SEARCH,
-                        status="failed",
-                        latency_ms=latency_ms,
-                        error=str(exc),
-                    )
                     self._storage.update_query(
                         query_id,
                         status=QueryStatus.FAILED.value,
@@ -540,24 +792,33 @@ class ResearchRunner:
                         error_message = str(exc)
                         break
                     continue
-                latency_ms = int((time.monotonic() - started) * 1000)
+
                 hits = list(response.hits[: preset.max_results_per_query])
+                search_cost = compute_call_cost(
+                    self._pricing(used_provider),
+                    ProviderKind.SEARCH,
+                    units=float(len(hits)),
+                )
+                budget.record_cost(search_cost)
                 self._log_call(
                     session_id=session_id,
-                    provider=search_provider_name,
+                    provider=used_provider,
                     kind=ProviderKind.SEARCH,
                     status="ok",
-                    latency_ms=latency_ms,
+                    latency_ms=search_latency_ms,
                     units=float(len(hits)),
+                    cost_usd=search_cost,
                 )
                 self._storage.update_query(
                     query_id,
                     status=QueryStatus.DONE.value,
                     result_count=len(hits),
+                    provider=used_provider,
                     finished_at=utcnow(),
                 )
                 stats["search_hits"] += len(hits)
 
+                tasks: list[asyncio.Task[None]] = []
                 page_budget_exhausted = False
                 for hit in hits:
                     canonical_url = canonicalize_url(hit.url)
@@ -570,18 +831,30 @@ class ResearchRunner:
                         break
                     budget.consume_page()
                     stats["pages_attempted"] += 1
-                    await self._process_hit(
-                        session_id=session_id,
-                        hit=hit,
-                        canonical_url=canonical_url,
-                        target=request.target,
-                        scope=scope,
-                        external_llm_sensitive=external_llm_sensitive,
-                        stats=stats,
+                    tasks.append(
+                        asyncio.create_task(
+                            self._run_page_task(
+                                semaphore=semaphore,
+                                session_id=session_id,
+                                hit=hit,
+                                canonical_url=canonical_url,
+                                target=request.target,
+                                scope=scope,
+                                external_llm_sensitive=external_llm_sensitive,
+                                budget=budget,
+                                stats=stats,
+                            )
+                        )
                     )
+                if tasks:
+                    outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+                    for outcome in outcomes:
+                        if isinstance(outcome, BaseException):
+                            raise outcome
                 if page_budget_exhausted:
                     break
 
+            cost_limit_reached = cost_limit_reached or budget.cost_cap_reached
             if status is SessionStatus.COMPLETED and (hit_limit or had_query_errors):
                 status = SessionStatus.PARTIAL
         except Exception as exc:
@@ -620,6 +893,12 @@ class ResearchRunner:
             llm_calls=stats["llm_calls"],
             llm_errors=stats["llm_errors"],
             llm_pages_skipped_egress=stats["llm_pages_skipped_egress"],
+            llm_skipped_budget=stats["llm_skipped_budget"],
+            cost_usd=budget.spent_usd,
+            max_cost_usd=budget.max_cost_usd,
+            cost_unknown_calls=budget.cost_unknown_calls,
+            cost_limit_reached=cost_limit_reached,
+            cost_warnings=tuple(cost_warnings),
             hit_limit=hit_limit,
             error=error_message,
         )
@@ -627,6 +906,7 @@ class ResearchRunner:
         summary_dict["status"] = status.value
         summary_dict["budget"] = budget.snapshot()
         summary_dict["policy_profile"] = POLICY_PROFILE
+        summary_dict["cost_warnings"] = list(cost_warnings)
         self._storage.update_session(
             session_id,
             status=status.value,
@@ -648,14 +928,17 @@ class ResearchRunner:
                 "claims_rejected": stats["claims_rejected"],
                 "llm_calls": stats["llm_calls"],
                 "llm_errors": stats["llm_errors"],
+                "cost_usd": budget.spent_usd,
+                "cost_limit_reached": cost_limit_reached,
                 "hit_limit": hit_limit,
             },
         )
         logger.info(
-            "Session %s finished: %s (%d queries, %d sources extracted)",
+            "Session %s finished: %s (%d queries, %d sources extracted, cost $%.6f)",
             session_id,
             status.value,
             stats["queries_run"],
             stats["sources_extracted"],
+            budget.spent_usd,
         )
         return summary

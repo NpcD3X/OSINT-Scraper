@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Typed provider errors.
 
-Only ``TransientError`` and ``RateLimitedError`` are retryable. Policy blocks
-and authentication failures are terminal for the current call.
+Only ``ProviderTransientError`` and ``ProviderRateLimitedError`` are retried
+by the runner. Authentication, quota, bad-response, circuit-open and
+policy/configuration errors are terminal for the current call.
 """
 
 from __future__ import annotations
@@ -27,9 +28,21 @@ class ProviderQuotaError(ProviderError):
 class ProviderRateLimitedError(ProviderError):
     """The provider asked us to slow down."""
 
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 class ProviderTransientError(ProviderError):
     """A retryable network or server-side failure."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class ProviderCircuitOpenError(ProviderError):
+    """The local circuit breaker is open for this provider."""
 
 
 class ProviderBadResponseError(ProviderError):

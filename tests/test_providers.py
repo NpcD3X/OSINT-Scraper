@@ -13,6 +13,7 @@ from osint_scraper.providers.errors import (
     ProviderAuthError,
     ProviderBadResponseError,
     ProviderNotConfiguredError,
+    ProviderQuotaError,
     ProviderRateLimitedError,
     ProviderTransientError,
 )
@@ -233,7 +234,7 @@ async def test_openrouter_missing_model_and_errors() -> None:
 
     for status, error_type in [
         (401, ProviderAuthError),
-        (402, ProviderRateLimitedError),
+        (402, ProviderQuotaError),
         (429, ProviderRateLimitedError),
         (503, ProviderTransientError),
     ]:
@@ -323,6 +324,53 @@ async def test_ollama_health_missing_model_and_unreachable() -> None:
     health = await unreachable.health_check()
     await unreachable.aclose()
     assert health.ok is False
+
+
+async def test_provider_retry_after_headers() -> None:
+    tavily = TavilySearchProvider(
+        "tvly-key",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(429, headers={"retry-after": "2.5"}, json={})
+        ),
+    )
+    with pytest.raises(ProviderRateLimitedError) as excinfo:
+        await tavily.search("q")
+    assert excinfo.value.retry_after == pytest.approx(2.5)
+    await tavily.aclose()
+
+    openrouter = OpenRouterProvider(
+        "or-key",
+        default_model="m",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(429, headers={"retry-after": "7"}, json={})
+        ),
+    )
+    with pytest.raises(ProviderRateLimitedError) as excinfo:
+        await openrouter.complete([LLMMessage(role="user", content="x")])
+    assert excinfo.value.retry_after == pytest.approx(7.0)
+    await openrouter.aclose()
+
+    ollama = OllamaProvider(
+        default_model="m",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(503, headers={"retry-after": "3"}, json={})
+        ),
+    )
+    with pytest.raises(ProviderTransientError) as excinfo:
+        await ollama.complete([LLMMessage(role="user", content="x")])
+    assert excinfo.value.retry_after == pytest.approx(3.0)
+    await ollama.aclose()
+
+    ollama_rate = OllamaProvider(
+        default_model="m",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(429, headers={"retry-after": "1.5"}, json={})
+        ),
+    )
+    with pytest.raises(ProviderRateLimitedError) as excinfo:
+        await ollama_rate.complete([LLMMessage(role="user", content="x")])
+    assert excinfo.value.retry_after == pytest.approx(1.5)
+    await ollama_rate.aclose()
 
 
 async def test_direct_http_extractor(public_resolver) -> None:

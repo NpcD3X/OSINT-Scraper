@@ -28,6 +28,14 @@ def test_defaults_have_expected_presets_and_providers() -> None:
     assert config.research.http.respect_robots is True
     assert config.llm.max_input_chars == 12_000
     assert config.llm.max_claims_per_page == 25
+    assert config.research.concurrency == 4
+    assert config.research.search_fallback == []
+    assert config.research.retry.max_attempts == 3
+    assert config.research.retry.base_delay_seconds == 1.0
+    assert config.research.retry.max_delay_seconds == 30.0
+    assert config.research.retry.circuit_failure_threshold == 5
+    assert config.providers["ollama"].pricing.per_call_usd == 0.0
+    assert config.providers["tavily"].pricing.per_call_usd is None
 
 
 def test_paths_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

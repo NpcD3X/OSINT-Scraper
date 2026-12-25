@@ -38,3 +38,31 @@ def test_budget_timeout() -> None:
     assert budget.can_query() is False
     assert budget.can_fetch_page() is False
     assert budget.remaining_seconds() == 0
+
+
+def test_budget_cost_tracking_and_cap() -> None:
+    budget = RunBudget.from_preset(
+        DepthSettings(max_queries=2, max_pages=1, max_seconds=60, max_results_per_query=3),
+        max_cost_usd=0.1,
+    )
+    assert budget.cost_cap_reached is False
+    budget.record_cost(0.04)
+    assert budget.spent_usd == pytest.approx(0.04)
+    budget.record_cost(0.0)
+    budget.record_cost(None)
+    assert budget.cost_unknown_calls == 1
+    assert budget.cost_cap_reached is False
+    budget.record_cost(0.06)
+    assert budget.spent_usd == pytest.approx(0.1)
+    assert budget.cost_cap_reached is True
+    snapshot = budget.snapshot()
+    assert snapshot["max_cost_usd"] == pytest.approx(0.1)
+    assert snapshot["spent_usd"] == pytest.approx(0.1)
+    assert snapshot["cost_unknown_calls"] == 1
+
+    unlimited = RunBudget.from_preset(
+        DepthSettings(max_queries=1, max_pages=1, max_seconds=60, max_results_per_query=3)
+    )
+    unlimited.record_cost(100.0)
+    assert unlimited.cost_cap_reached is False
+    assert unlimited.max_cost_usd is None

@@ -82,9 +82,14 @@ def render_markdown(report: ReportData) -> str:
             "llm_calls",
             "llm_errors",
             "llm_pages_skipped_egress",
+            "llm_skipped_budget",
+            "cost_usd",
+            "max_cost_usd",
+            "cost_unknown_calls",
+            "cost_limit_reached",
             "hit_limit",
         ):
-            if key in summary:
+            if key in summary and summary[key] is not None:
                 lines.append(f"| {key} | {_cell(summary[key])} |")
         lines.append("")
 
@@ -159,5 +164,7 @@ def render_markdown(report: ReportData) -> str:
         "stored page text. Verification proves the quote exists, not that the claim is "
         "true or complete; treat claims as machine-extracted leads."
     )
+    for warning in summary.get("cost_warnings", []) or []:
+        lines.append(f"- **Cost warning:** {_cell(warning)}")
     lines.append("")
     return "\n".join(lines)

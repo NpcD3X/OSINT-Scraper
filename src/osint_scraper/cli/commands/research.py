@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
@@ -111,16 +111,26 @@ def _select_llm_provider(runtime: Runtime, requested: str | None) -> str | None:
 
 
 async def _execute(runtime: Runtime, request: SessionRequest) -> RunSummary:
-    search = None
-    extractor = None
-    llm = None
+    closables: list[Any] = []
     try:
-        search = build_search_provider(
-            request.search_provider or "tavily", runtime.config, runtime.secrets
-        )
+        primary_name = request.search_provider or "tavily"
+        search = build_search_provider(primary_name, runtime.config, runtime.secrets)
+        closables.append(search)
+        fallback_providers = []
+        for fallback_name in runtime.config.research.search_fallback:
+            if fallback_name == primary_name:
+                continue
+            fallback_provider = build_search_provider(
+                fallback_name, runtime.config, runtime.secrets
+            )
+            closables.append(fallback_provider)
+            fallback_providers.append(fallback_provider)
         extractor = build_extraction_provider("http", runtime.config, runtime.secrets)
+        closables.append(extractor)
+        llm = None
         if request.llm_provider:
             llm = build_llm_provider(request.llm_provider, runtime.config, runtime.secrets)
+            closables.append(llm)
         runner = ResearchRunner(
             storage=runtime.storage,
             blobs=runtime.blobs,
@@ -128,15 +138,12 @@ async def _execute(runtime: Runtime, request: SessionRequest) -> RunSummary:
             search_provider=search,
             extraction_provider=extractor,
             llm_provider=llm,
+            fallback_search_providers=fallback_providers,
         )
         return await runner.run(request)
     finally:
-        if search is not None:
-            await search.aclose()
-        if extractor is not None:
-            await extractor.aclose()
-        if llm is not None:
-            await llm.aclose()
+        for closable in closables:
+            await closable.aclose()
 
 
 def research(

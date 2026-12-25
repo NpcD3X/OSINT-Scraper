@@ -13,8 +13,10 @@ from osint_scraper.providers.base import LLMMessage, LLMResponse, ProviderHealth
 from osint_scraper.providers.errors import (
     ProviderBadResponseError,
     ProviderNotConfiguredError,
+    ProviderRateLimitedError,
     ProviderTransientError,
 )
+from osint_scraper.providers.resilience import parse_retry_after
 
 DEFAULT_BASE_URL = "http://localhost:11434"
 
@@ -60,10 +62,17 @@ class OllamaProvider:
         status = response.status_code
         if status < 400:
             return
+        retry_after = parse_retry_after(response.headers.get("retry-after"))
         if status == 404:
             raise ProviderBadResponseError("Ollama endpoint or model not found (HTTP 404).")
-        if status >= 500:
-            raise ProviderTransientError(f"Ollama server error (HTTP {status}).")
+        if status == 429:
+            raise ProviderRateLimitedError(
+                "Ollama rate limit reached (HTTP 429).", retry_after=retry_after
+            )
+        if status >= 500 or status == 408:
+            raise ProviderTransientError(
+                f"Ollama server error (HTTP {status}).", retry_after=retry_after
+            )
         raise ProviderBadResponseError(f"Ollama request rejected (HTTP {status}).")
 
     async def complete(

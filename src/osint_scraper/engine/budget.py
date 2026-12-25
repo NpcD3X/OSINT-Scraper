@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Per-run resource budgets: queries, pages and elapsed time."""
+"""Per-run resource budgets: queries, pages, elapsed time and cost cap."""
 
 from __future__ import annotations
 
@@ -20,18 +20,24 @@ class RunBudget:
     max_seconds: float
     max_expansion_rounds: int
     max_results_per_query: int
+    max_cost_usd: float | None = None
     started_at: float = field(default_factory=time.monotonic)
     queries_used: int = 0
     pages_used: int = 0
+    spent_usd: float = 0.0
+    cost_unknown_calls: int = 0
 
     @classmethod
-    def from_preset(cls, preset: DepthSettings) -> RunBudget:
+    def from_preset(
+        cls, preset: DepthSettings, *, max_cost_usd: float | None = None
+    ) -> RunBudget:
         return cls(
             max_queries=preset.max_queries,
             max_pages=preset.max_pages,
             max_seconds=float(preset.max_seconds),
             max_expansion_rounds=preset.max_expansion_rounds,
             max_results_per_query=preset.max_results_per_query,
+            max_cost_usd=max_cost_usd,
         )
 
     def elapsed(self) -> float:
@@ -56,7 +62,20 @@ class RunBudget:
             raise BudgetExceeded("page/time budget exhausted")
         self.pages_used += 1
 
-    def snapshot(self) -> dict[str, int | float]:
+    @property
+    def cost_cap_reached(self) -> bool:
+        """True when a cost cap exists and recorded known spend has reached it."""
+        return self.max_cost_usd is not None and self.spent_usd >= self.max_cost_usd
+
+    def record_cost(self, cost_usd: float | None) -> None:
+        """Record a completed call's estimated cost (or that it was unknown)."""
+        if cost_usd is None:
+            self.cost_unknown_calls += 1
+            return
+        if cost_usd > 0:
+            self.spent_usd = round(self.spent_usd + cost_usd, 8)
+
+    def snapshot(self) -> dict[str, int | float | None]:
         return {
             "max_queries": self.max_queries,
             "max_pages": self.max_pages,
@@ -66,4 +85,7 @@ class RunBudget:
             "queries_used": self.queries_used,
             "pages_used": self.pages_used,
             "elapsed_seconds": round(self.elapsed(), 2),
+            "max_cost_usd": self.max_cost_usd,
+            "spent_usd": self.spent_usd,
+            "cost_unknown_calls": self.cost_unknown_calls,
         }

@@ -55,6 +55,7 @@ def _config(**overrides) -> AppConfig:
     config = AppConfig()
     config.research.http.per_host_delay_seconds = 0.0
     config.research.http.timeout_seconds = 2.0
+    config.research.retry.max_attempts = 1
     for key, value in overrides.items():
         setattr(config, key, value)
     return config

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -198,3 +199,30 @@ class Storage:
                 if raw_hash:
                     hashes.add(raw_hash)
             return hashes
+
+    def monthly_cost_usd(self, now: datetime | None = None) -> float:
+        """Sum recorded call costs for the current UTC calendar month."""
+        current = now or datetime.now(UTC)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=UTC)
+        start = current.astimezone(UTC).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        if start.month == 12:
+            next_start = start.replace(year=start.year + 1, month=1)
+        else:
+            next_start = start.replace(month=start.month + 1)
+        with self.database.session() as session:
+            stmt = select(ProviderCallRow.cost_usd, ProviderCallRow.created_at).where(
+                ProviderCallRow.cost_usd.is_not(None)
+            )
+            total = 0.0
+            for cost, created_at in session.execute(stmt):
+                if cost is None or created_at is None:
+                    continue
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=UTC)
+                moment = created_at.astimezone(UTC)
+                if start <= moment < next_start:
+                    total += float(cost)
+            return round(total, 8)

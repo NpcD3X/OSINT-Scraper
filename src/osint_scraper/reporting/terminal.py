@@ -73,11 +73,18 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
             "llm_calls",
             "llm_errors",
             "llm_pages_skipped_egress",
+            "llm_skipped_budget",
+            "cost_usd",
+            "max_cost_usd",
+            "cost_unknown_calls",
+            "cost_limit_reached",
             "hit_limit",
         ):
-            if key in summary:
+            if key in summary and summary[key] is not None:
                 summary_table.add_row(escape(key.replace("_", " ")), escape(str(summary[key])))
         console.print(summary_table)
+        for warning in summary.get("cost_warnings", []) or []:
+            console.print(f"[yellow]Cost warning:[/yellow] {escape(str(warning))}")
 
     if report.queries:
         qtable = Table(title="Queries", show_lines=False)

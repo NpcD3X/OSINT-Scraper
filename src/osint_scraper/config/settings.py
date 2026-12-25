@@ -46,10 +46,25 @@ class HttpSettings(BaseModel):
     respect_robots: bool = True
 
 
+class RetrySettings(BaseModel):
+    """Retry and circuit-breaker policy for provider calls (search, LLM)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_attempts: int = Field(default=3, ge=1, le=10)
+    base_delay_seconds: float = Field(default=1.0, ge=0, le=60)
+    max_delay_seconds: float = Field(default=30.0, ge=0, le=600)
+    jitter: float = Field(default=0.25, ge=0, le=1)
+    circuit_failure_threshold: int = Field(default=5, ge=1, le=100)
+    circuit_cooldown_seconds: float = Field(default=60.0, ge=0, le=3600)
+
+
 class ResearchSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     concurrency: int = Field(default=4, ge=1, le=32)
+    search_fallback: list[str] = Field(default_factory=list)
+    retry: RetrySettings = Field(default_factory=RetrySettings)
     http: HttpSettings = Field(default_factory=HttpSettings)
     depth_presets: dict[str, DepthSettings] = Field(
         default_factory=lambda: {
@@ -104,6 +119,21 @@ class BudgetSettings(BaseModel):
     per_run_usd: float | None = Field(default=None, ge=0)
 
 
+class ProviderPricing(BaseModel):
+    """Optional user-configured call pricing used for the local cost ledger.
+
+    No vendor prices are hardcoded. A provider's cost is unknown (recorded as
+    ``None``) until at least one applicable rate is configured here.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    per_call_usd: float | None = Field(default=None, ge=0)
+    per_unit_usd: float | None = Field(default=None, ge=0)
+    input_per_million_usd: float | None = Field(default=None, ge=0)
+    output_per_million_usd: float | None = Field(default=None, ge=0)
+
+
 class ProviderSettings(BaseModel):
     """Non-secret settings for one provider. Keys live in keyring/env."""
 
@@ -113,6 +143,7 @@ class ProviderSettings(BaseModel):
     model: str | None = None
     base_url: str | None = None
     options: dict[str, Any] = Field(default_factory=dict)
+    pricing: ProviderPricing = Field(default_factory=ProviderPricing)
 
 
 def default_provider_settings() -> dict[str, ProviderSettings]:
@@ -121,7 +152,7 @@ def default_provider_settings() -> dict[str, ProviderSettings]:
             enabled=True,
             base_url="https://api.tavily.com",
         ),
-        "http": ProviderSettings(enabled=True),
+        "http": ProviderSettings(enabled=True, pricing=ProviderPricing(per_call_usd=0.0)),
         "openrouter": ProviderSettings(
             enabled=True,
             base_url="https://openrouter.ai/api/v1",
@@ -129,6 +160,7 @@ def default_provider_settings() -> dict[str, ProviderSettings]:
         "ollama": ProviderSettings(
             enabled=True,
             base_url="http://localhost:11434",
+            pricing=ProviderPricing(per_call_usd=0.0),
         ),
     }
 

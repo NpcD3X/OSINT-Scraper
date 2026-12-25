@@ -85,6 +85,9 @@ def _config() -> AppConfig:
     config = AppConfig()
     config.research.http.per_host_delay_seconds = 0.0
     config.research.http.timeout_seconds = 2.0
+    # Most tests here isolate claim behaviour from retry/backoff; dedicated
+    # resilience tests configure retries explicitly.
+    config.research.retry.max_attempts = 1
     return config
 
 
@@ -400,6 +403,61 @@ async def test_llm_unexpected_exception_records_error_but_run_completes(
     assert len(calls) == 1
     assert calls[0].status == "failed"
     assert "RuntimeError" in (calls[0].error or "")
+
+
+class _FlakyLLM(FakeLLMProvider):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.attempts = 0
+
+    async def complete(self, messages, **kwargs):  # type: ignore[no-untyped-def]
+        self.attempts += 1
+        if self.attempts == 1:
+            raise ProviderTransientError("LLM busy")
+        return await super().complete(messages, **kwargs)
+
+
+async def test_transient_llm_error_is_retried_then_succeeds(
+    storage: Storage, blobs: BlobStore
+) -> None:
+    config = _config()
+    config.research.retry.max_attempts = 3
+    config.research.retry.base_delay_seconds = 0.4
+    config.research.retry.jitter = 0.0
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    llm = _FlakyLLM(CLAIMS_JSON, name="fake-llm")
+    routes = {"https://example.com/alice": (200, "text/html", SAFE_PAGE)}
+    transport, _calls = make_transport(routes)
+    extractor = DirectHttpExtractor(
+        config.research.http, resolver=resolver_for(), transport=transport
+    )
+    search = MockSearchProvider(
+        hits=[SearchHit(title="Alice Example", url="https://example.com/alice")]
+    )
+    runner = ResearchRunner(
+        storage=storage,
+        blobs=blobs,
+        config=config,
+        search_provider=search,
+        extraction_provider=extractor,
+        llm_provider=llm,
+        sleep=fake_sleep,
+        rng=lambda: 0.5,
+    )
+    summary = await runner.run(_request(consent=False))
+    assert summary.status is SessionStatus.COMPLETED
+    assert summary.claims_extracted == 2
+    assert summary.llm_calls == 1
+    assert summary.llm_errors == 0
+    assert llm.attempts == 2
+    assert sleeps == [0.4]
+    llm_calls = _llm_calls(storage, summary.session_id)
+    assert [c.status for c in llm_calls] == ["failed", "ok"]
+    assert llm_calls[0].error == "LLM busy"
 
 
 async def test_max_claims_per_page_is_respected(storage: Storage, blobs: BlobStore) -> None:
