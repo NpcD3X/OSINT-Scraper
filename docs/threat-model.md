@@ -1,0 +1,65 @@
+# Threat model
+
+Scope: OSINT-Scraper v0.1.0 running as a single-user local CLI on Linux. This document is reviewed whenever the storage, provider, LLM or remediation design changes.
+
+Out of scope: a compromised OS account, malware with read access to the user's files, physical access to an unencrypted disk, and the security of third-party providers themselves.
+
+## Assets
+
+1. **Provider API keys** (Tavily, OpenRouter, future TinyFish) — cost and account abuse if leaked.
+2. **Sensitive findings and extracted evidence** — personal data, potentially special-category data; privacy harm if exposed.
+3. **Research sessions and reports** — reveal who is being researched and why.
+4. **Local host and network** — must not be reachable through target URLs or redirects (SSRF).
+5. **Report integrity** — reports must not turn fabricated or poisoned claims into apparent fact.
+6. **User and third parties** — the tool must not become a stalking, doxxing, harassment or surveillance instrument.
+
+## Trust boundaries and data flows
+
+- **User → CLI:** trusted interactive user on the local machine; choices such as consent and purpose are persisted in an audit trail.
+- **CLI → local files:** config, SQLite DB, blob store, logs and exports; all restricted to the user (`0700` dirs, `0600` files).
+- **CLI → search provider (Tavily):** queries and API key leave the machine. Queries can reveal research intent; the user should choose a provider they trust. No page content or findings are sent to the search provider.
+- **CLI → target websites:** direct HTTP GETs with a descriptive user agent; `robots.txt`, per-host delay, size limits and content-type allowlist enforced. Only public IPs are contacted.
+- **CLI → LLM provider (OpenRouter) / local Ollama:** adapters exist but the v0.1 engine does not call them. Future integration must send only extracted content with the egress/consent gates, treat page text as untrusted data, and require separate consent for sensitive spans.
+- **Web content → CLI:** completely untrusted. Parsed, never executed (no browser default, no shell, no dynamic imports from page content).
+
+## Threats and mitigations
+
+| # | Threat | Impact | Mitigation | Status |
+| --- | --- | --- | --- | --- |
+| T1 | API key leaks via logs, tracebacks, reports or config | Account abuse, cost | Env-first `SecretStore`; keyring storage; keys never written to config/DB; redaction added to every log handler; reports contain no config secrets; tests assert keys are not echoed; error messages omit response bodies | Implemented |
+| T2 | Keyring call hangs on headless Linux and freezes CLI | Availability | Secret reads run in daemon threads with short timeout; store falls back to env and tells user; write uses a longer bounded timeout | Implemented |
+| T3 | Local archive theft (sensitive findings, evidence blobs, DB) | Privacy harm | `0700` dirs, `0600` files; raw snapshots off by default and only under full scope; secrets not stored; full-disk encryption recommended; DB encryption is not implemented | Partially mitigated |
+| T4 | Sensitive data stored without consent | Privacy harm, unlawful processing | Single policy function resolves scope; redaction happens *before* hashing/storage unless scope is full; raw HTML snapshot blocked unless full scope; consent record + audit events; report builder re-checks scope | Implemented |
+| T5 | SSRF / local-network probing via target URLs or redirects | Internal network access | `validate_url` allows only http/https without credentials; host resolves to IPs; every IP must be globally routable (loopback, private, link-local, metadata, multicast, CGNAT, IPv4-mapped IPv6 blocked); each redirect hop is re-validated; content-type and size limits | Implemented (see limitation L1) |
+| T6 | Malicious web content parsed or fed to LLM (prompt injection) | False findings, misuse | No HTML execution; readable-text extraction only; no LLM calls in engine yet. Planned: strict delimiters, JSON-schema constraints, span verification, no tool access for the model | Partially (LLM not yet wired) |
+| T7 | Data poisoning / false claims / defamation risk | Wrong reports, harm to subjects | Reports label data as extracted, list sources and statuses, state limitations; no auto-merged identities or LLM-generated facts yet. Planned: span verification, corroboration tiers, contradictions, review queue | Partially (foundations) |
+| T8 | Misuse for stalking/doxxing/harassment/unauthorised surveillance | Real-world harm | Strict-by-default policy with no bypass flag; purpose + relationship prompt; personal-sensitive discovery only for self/authorised personal audits, professional-only otherwise; no automated contact; no stealth features; explanatory consent panel; README/DISCLAIMER; audit trail | Implemented as far as a local open-source tool can |
+| T9 | Breached/credential data ingestion | Illegal/unsafe, misleading | No breach-database integrations; credentials are never a target category. Planned: regex/credential detector that drops content with a content-free note | Partially (no ingestion paths) |
+| T10 | Third-party provider exposure and cost | Privacy leak, bill shock | Provider status shows egress class (`external API` vs `local/direct`); required no mandatory cloud; per-run query/page/time budgets; provider call log present. Planned: price table, monthly/per-run cost caps, circuit breaker | Partially |
+| T11 | Supply-chain compromise / malicious dependency or plugin | Code execution with user privileges | Minimal dependency set; `uv.lock` pins versions; mypy/ruff/tests in CI; no automatic plugin loading. Planned: entry-point plugins with explicit allowlist, `pip-audit` in CI, dependency licence scan | Partially |
+| T12 | Evidence tampering or accidental loss | Broken audit trail | Content-addressed SHA-256 blobs verified on read; source rows record hashes; atomic writes; audit events. Planned: archive manifest + verify command, hash-chained audit log | Partially |
+| T13 | Deletion leaves remnants | Data persists after purge | `sessions delete` cascades DB rows and removes unreferenced blobs; WAL checkpoint/VACUUM and export cleanup planned; SSD/CoW physical erasure cannot be guaranteed by software | Partially |
+| T14 | Report/terminal injection through target-controlled strings | Terminal escape injection, misleading output | Dynamic values passed through Rich markup escaping; Markdown table cell escaping; no raw markup from web content | Implemented |
+| T15 | Command/shell injection via URLs or filenames | Code execution | No shell invocation of fetched data; exports written via `Path` + `tempfile`; SQL via SQLAlchemy bound parameters | Implemented |
+| T16 | Accidental network access in tests/CI | Flaky/unwanted requests | Tests use `httpx.MockTransport` and a fake resolver; no live calls in the suite | Implemented |
+
+## Known limitations and self-critical notes
+
+- **L1 — DNS rebinding (TOCTOU).** The SSRF guard resolves a hostname and validates the returned IPs, but `httpx` resolves the hostname again when connecting. A hostile DNS server could return a public IP to the validation lookup and a private IP to the connection. This is not covered by tests and is a real gap for worst-case inputs. Mitigation direction: pin the connection to the validated IP (preserving Host/SNI) or use a custom transport. Until then, treat the guard as strong against literal IPs, redirects and ordinary hostnames, not against a determined DNS-rebinding attacker.
+- **L2 — PII detector recall.** v0.1 detects only email addresses and international phone numbers. Addresses, names, identifiers and names in images are not detected. Sensitive handling is therefore best-effort; the conservative policy (redact unless full scope) limits exposure, but users should not treat a report as proof that no sensitive data exists.
+- **L3 — Local data at rest.** SQLite and blobs are not encrypted. Anyone who can read the user's files (or steal the disk) can read a full-scope archive. Full-disk encryption is assumed.
+- **L4 — Consent is user-asserted.** The tool enforces purpose/relationship gating, but cannot verify that the user is the subject or is authorised. Legal basis and lawful purpose remain the user's responsibility.
+- **L5 — No completeness guarantee.** Coverage is bounded by Tavily's index, budgets, robots.txt and website availability. The report explicitly does not claim completeness.
+- **L6 — Large opaque blobs in tests.** PII redaction tests cover the text path; exported archives/backups are not yet redacted by a separate scanning pass.
+- **L7 — Third-party terms.** Honouring robots.txt and rate limits reduces risk but does not equal compliance with every website's terms; the user remains responsible.
+
+## Abuse-resistance review checklist
+
+Before adding a feature, ask:
+
+1. Does it bypass a login, CAPTCHA, paywall, `robots.txt` or other access control? If yes, do not build it.
+2. Does it collect credentials, breached data or non-public information? If yes, do not build it.
+3. Does it add automated contact, messaging, form submission or account creation? If yes, do not build it.
+4. Does it let one session's data flow into another user's context or leave the machine unexpectedly? If yes, add an explicit gate and disclosure.
+5. Does it store more sensitive data than necessary, or for longer? If yes, reconsider defaults and retention.
+6. Can it be misused to track a third party's location or contacts? If yes, restrict it to authorised personal audits or add corroboration/redaction.

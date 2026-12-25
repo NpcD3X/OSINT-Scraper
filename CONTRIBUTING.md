@@ -1,0 +1,48 @@
+# Contributing
+
+Thanks for considering a contribution. OSINT-Scraper is a privacy-sensitive research tool; contributions must respect its strict policy (public sources only, no access-control bypass, no breached data, no automated contact).
+
+## Development setup
+
+```bash
+git clone https://github.com/NpcD3X/OSINT-Scraper.git
+cd OSINT-Scraper
+uv sync --extra dev
+uv run ruff check src tests
+uv run mypy src
+uv run pytest
+```
+
+Python 3.12+ is required. Tests must not make live network requests; use `httpx.MockTransport`, the fake resolvers in `tests/helpers.py`, and mock providers. Live tests, if ever added, must be opt-in and excluded from the default suite.
+
+## What to keep in mind
+
+- **Architecture rules:** core modules (`domain`, `engine`, `content`, `privacy`, reporting builder) must not import provider SDKs or read environment variables. Adapters accept injected config/secrets and HTTP transports. See [docs/architecture.md](docs/architecture.md).
+- **Policy:** never add a flag that bypasses `robots.txt`, rate limits, login walls, CAPTCHAs or paywalls, and never route a policy-blocked URL through another provider. Sensitive data must stay behind the consent/purpose matrix in `privacy/policy.py`.
+- **Secrets:** never log, print, commit or include API keys in config, tests, fixtures or reports. Use fake keys like `tvly-dummy-key` in tests only.
+- **Providers:** map failures to the typed errors in `providers/errors.py`; include a `ProviderInfo` with egress disclosure; add mock-transport tests; do not describe unverified adapters as complete (update docs/roadmap status honestly).
+- **Evidence and honesty:** do not add functionality that presents LLM output or unresolved matches as established fact. New storage fields should preserve provenance (URL, spans, hashes, timestamps) where relevant.
+- **Dependencies:** keep the dependency set minimal; prefer one well-maintained library over several small ones. Verify that new dependencies have licences compatible with AGPL-3.0 (no GPLv2-only or proprietary code). Update `uv.lock` with `uv lock`.
+- **Docs:** update README status table and relevant docs when behaviour changes.
+
+## Tests
+
+- Add tests for every behaviour change and for security-relevant fixes (include a regression test that fails before the fix).
+- Run the full checks locally before opening a pull request:
+  ```bash
+  uv run ruff check src tests
+  uv run mypy src
+  uv run pytest
+  ```
+- 146 tests exist at the time of writing; keep them fast and deterministic.
+
+## Pull requests
+
+- One focused change per pull request; describe what changed, why, how it was tested, and any risks or follow-ups.
+- Note any change to the consent/sensitive-data policy, data model, provider egress or stored data explicitly — these need careful review.
+- Maintainers may merge directly once checks pass; there is no CLA. By contributing you agree your contribution is licensed under AGPL-3.0.
+
+## Reporting bugs and security issues
+
+- Normal bugs: open a GitHub issue with reproduction steps and environment details; never paste API keys or sensitive research output.
+- Security vulnerabilities: follow [SECURITY.md](SECURITY.md), not a public issue.
