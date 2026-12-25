@@ -24,7 +24,7 @@ OSINT-Scraper searches public information about a target (person, company, usern
 | Query planning (deterministic families, sensitive-query gating) | Implemented |
 | Per-run budgets: queries, pages, elapsed time, soft cost caps | Implemented |
 | Retries with exponential backoff + jitter, `Retry-After`, per-provider circuit breaker | Implemented |
-| Search provider fallback chain (`research.search_fallback`, e.g. Tavily → TinySearch) | Implemented |
+| Search provider fallback chain (`research.search_fallback`, e.g. TinySearch → Tavily) | Implemented (default prefers TinySearch when both keys are configured) |
 | Bounded concurrent page fetching (`research.concurrency`) with per-host politeness locks | Implemented |
 | Deduplication (canonical URLs) + content-addressed evidence blobs | Implemented |
 | Policy-bound fetcher: robots.txt, SSRF guard, redirect re-validation, size/content-type limits, per-host delay | Implemented |
@@ -206,7 +206,7 @@ osint-scraper providers test openrouter
 osint-scraper providers test ollama
 ```
 
-**TinySearch** is a second live search adapter. To use it as a fallback when Tavily fails, set `research.search_fallback = ["tinysearch"]` in `config.toml`. **TinyFetch** is used automatically as an extraction fallback when a TinyFish key is configured and enabled: direct HTTP still runs first, and TinyFetch is only tried when the direct fetch was policy-allowed but returned unsupported/empty/thin content (below `research.extraction_fallback_min_chars`, default 200). Robots-disallowed, private-address, HTTP-error or otherwise policy-blocked URLs are **never** sent to TinyFish.
+**TinySearch** is the preferred live search adapter when its key is configured (it is listed before Tavily, so the default "first ready" search provider is TinySearch; TinyFish's free plan has a much larger allowance than Tavily's ~1,000 credits, at some query latency cost). To fall back to Tavily when TinySearch fails, set `research.search_fallback = ["tavily"]`; to use Tavily as primary instead, pass `--search-provider tavily`. **TinyFetch** is used automatically as an extraction fallback when a TinyFish key is configured and enabled: direct HTTP still runs first, and TinyFetch is only tried when the direct fetch was policy-allowed but returned unsupported/empty/thin content (below `research.extraction_fallback_min_chars`, default 200). Robots-disallowed, private-address, HTTP-error or otherwise policy-blocked URLs are **never** sent to TinyFish. Successful TinyFetch fallback calls are logged in `provider_calls` and, when `[providers.tinyfetch.pricing]` is configured, counted in the cost ledger/soft caps; retryable TinyFish provider errors during fallback are retried with the standard backoff/breaker policy.
 
 If the keyring is unavailable (common on headless Linux), use environment variables. Keyring reads time out quickly so a missing secret service never hangs the CLI. See [docs/providers.md](docs/providers.md) for endpoints, egress, fallback rules and costs.
 
@@ -294,7 +294,7 @@ output_per_million_usd = 1.50 # example only
 ### Resilience and concurrency
 
 - **Retries:** transient/rate-limited search and LLM errors are retried up to 3 attempts (configurable via `[research.retry]`) with exponential backoff + jitter and `Retry-After` support; auth/quota/bad-response errors are not retried. Every failed attempt is logged in `provider_calls`.
-- **Circuit breaker:** after repeated retryable failures a provider's circuit opens for the run and calls fail fast; after a cooldown one half-open trial is allowed. Search falls back to providers listed in `research.search_fallback` (e.g. `["tinysearch"]`); TinyFetch fallback is handled separately by the extraction router (see above) and is never used to bypass policy blocks.
+- **Circuit breaker:** after repeated retryable failures a provider's circuit opens for the run and calls fail fast; after a cooldown one half-open trial is allowed. Search falls back to providers listed in `research.search_fallback` (e.g. `["tavily"]` with TinySearch primary); TinyFetch fallback is handled by the extraction router (with its own retry/breaker for TinyFish provider errors) and is never used to bypass policy blocks.
 - **Concurrency:** unique pages for a query are processed by up to `research.concurrency` tasks (default 4); same-host requests still wait for the per-host politeness delay. Budgets and dedupe happen before scheduling.
 
 ### Sensitive-data policy
@@ -334,7 +334,7 @@ osint-scraper remediation generate <session-id>                # create items fo
 ```
 
   Drafts are generated locally for you to edit and send yourself — the tool never sends requests automatically. `submitted` is not proof of removal: only `remediation recheck` sets `verified_removed`, and only when the source URL fetch succeeds and no longer contains the exposed value (it verifies that URL at that time, not the whole web). If the recheck cannot fetch or parse the source, the item becomes `cannot_verify`; if the value is still found, `still_public`.
-- **Verification v1:** claim findings are marked `corroborated` when the same subject/predicate/object appears on at least two independent registrable domains, `conflicting` when the same subject/predicate has different objects (listed in the **Contradictions** section), and `single_source` otherwise. Sensitive detector findings stay `directly_supported`. Source reliability tiers (`primary`, `official`, `social_or_directory`, `unclassified`) and rationales are shown per source; unclassified is explicit and no authority score is invented. These are transparent heuristics, not fact-checking.
+- **Verification v1:** claim findings are marked `corroborated` when the same subject/predicate/object appears on at least two independent registrable domains, `conflicting` when a **functional** subject/predicate has different objects (listed in the **Contradictions** section), and `single_source` otherwise. Multi-valued event/action predicates (`announced`, `launched`, `released`, `published`, `acquired`, `joined`, `works at`, `graduated from`, `provides`/`offers`, etc.) do not conflict when their objects differ; they are assessed per object. Sensitive detector findings stay `directly_supported`. Source reliability tiers (`primary`, `official`, `social_or_directory`, `unclassified`) and rationales are shown per source; unclassified is explicit and no authority score is invented. These are transparent heuristics, not fact-checking.
 - **Identity section:** proposed links between sources (with score, level, signals) are shown alongside confirmed clusters. Links are **never auto-merged**; only links you confirm form clusters. Review from the CLI:
 
 ```bash
@@ -378,9 +378,9 @@ CLI → session + consent record → query planner (deterministic)
 
 - **QUICK / STANDARD / DEEP** presets control query, page and time limits. Defaults are 10 queries / 25 pages / 5 minutes, 40 / 100 / 15 minutes, and 120 / 300 / 30 minutes. Users can change them in `config.toml`.
 - **Claim modes:** selecting `--llm-provider` uses LLM claim extraction (with exact-quote verification). In deterministic no-LLM mode, conservative rule-based patterns extract explicit claims such as `works at`, `joined`, `founded in`, `headquartered in`, `acquired`, role-of statements and `published`. The full sentence is stored as the quote with exact offsets; sentences containing redaction markers are rejected.
-- **Identity links:** after extraction, source pairs are scored with transparent signals (`author_matches_target`, `same_author`, `same_domain`, `context_match`, `title_mention`, `target_domain_anchor`, `handle_in_urls`). Pairs reaching at least the weak threshold are stored as `proposed` links; name-only mentions are never enough. Only `identity confirm` forms clusters; `identity reject` or re-review recalculates them, and decisions are audited.
+- **Identity links:** after extraction, source pairs are scored with transparent signals (`author_matches_target`, `same_author`, `same_domain`, `context_match`, `title_mention`, `target_domain_anchor`, `handle_in_urls`). Pairs reaching at least the weak threshold are stored as `proposed` links; name-only mentions are never enough, and pairs whose only signals are `same_domain` + `title_mention` (different pages on the same publisher site) are not proposed — a link needs at least one stronger identity signal. Only `identity confirm` forms clusters; `identity reject` or re-review recalculates them, and decisions are audited.
 - When a limit (including a cost cap) is reached the run ends gracefully as `partial` and the report says so.
-- Lead expansion from discovered identifiers, optional Playwright extraction, archive export and extra remediation playbooks are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md). TinySearch/TinyFetch calls are not yet included in the soft cost cap/ledger (only search and LLM calls are priced).
+- Lead expansion from discovered identifiers, optional Playwright extraction, archive export and extra remediation playbooks are not yet wired into the pipeline; see [docs/roadmap.md](docs/roadmap.md). Successful TinyFetch fallback calls are logged/costed when pricing is configured; failed fallback attempts are not logged in `provider_calls` and pricing still has to be configured by the user (no vendor prices are hardcoded).
 
 ## Data and privacy
 

@@ -77,7 +77,7 @@ A run prints the terminal report and the session ID. If a configured query/page/
 ### What a run does
 
 1. Deterministic query families are generated from the target and depth (4 queries for QUICK, 8 for STANDARD, all for DEEP). Contact-hunting queries for a person are only generated in full sensitive scope.
-2. Each query is sent to the primary search provider (first ready of Tavily/TinySearch by provider order) and retried on `transient`/`rate_limited` errors with exponential backoff + jitter honouring `Retry-After`, under a per-provider circuit breaker. On failure the configured `research.search_fallback` providers are tried in order (all failures, including auth/quota/circuit-open, move to the next provider), e.g. `["tinysearch"]` makes TinySearch the fallback after Tavily. The successful provider is recorded on the query; every failed attempt is a failed `provider_calls` row with latency and error. Search cost is estimated from user-configured pricing and recorded. Search hits are canonicalised and deduplicated.
+2. Each query is sent to the primary search provider (first ready in provider order: TinySearch, then Tavily) and retried on `transient`/`rate_limited` errors with exponential backoff + jitter honouring `Retry-After`, under a per-provider circuit breaker. On failure the configured `research.search_fallback` providers are tried in order (all failures, including auth/quota/circuit-open, move to the next provider), e.g. `["tavily"]` makes Tavily the fallback after TinySearch; use `--search-provider tavily` to force Tavily primary. The successful provider is recorded on the query; every failed attempt is a failed `provider_calls` row with latency and error. Search cost is estimated from user-configured pricing and recorded. Search hits are canonicalised and deduplicated.
 3. Up to the page budget, unique URLs are fetched under the strict policy **with bounded concurrency** (`research.concurrency`, default 4) while same-host requests remain serialized by the fetcher's per-host delay lock:
    - `robots.txt` is fetched and honoured; 401/403/5xx or an unreachable robots file disallows the fetch.
    - Hostnames must resolve only to public IP addresses; every redirect is re-validated.
@@ -97,7 +97,7 @@ Without `--llm-provider` (and when choosing "No LLM" in guided mode), LLM step 6
 
 After page processing the runner also:
 - proposes **identity links** between extracted sources using deterministic weighted signals and stores them as `proposed` only (never auto-confirmed), and
-- runs **cross-source verification** on claim findings: same subject/predicate/object on at least two independent registrable domains -> `corroborated`; same normalised subject/predicate with different objects -> `conflicting` (and listed as contradictions); otherwise `single_source`. Sensitive detector findings keep `directly_supported`.
+- runs **cross-source verification** on claim findings: same subject/predicate/object on at least two independent registrable domains -> `corroborated`; for **functional** predicates (e.g. `founded in`, `headquartered in`, role statements) different objects for the same subject/predicate -> `conflicting` (and listed as contradictions); multi-valued event/action predicates (`announced`, `launched`, `released`, `published`, `acquired`, `joined`, `works at`, `graduated from`, `provides`/`offers`, etc.) never conflict on different objects and are assessed per object instead; otherwise `single_source`. Sensitive detector findings keep `directly_supported`.
 
 Reports show cost metrics (`cost_usd`, `max_cost_usd`, `cost_unknown_calls`, `cost_limit_reached`, `llm_skipped_budget`) in the summary and print cost warnings when caps cannot be enforced because pricing is missing. Costs are local estimates from your configured rates, not provider invoices.
 
@@ -142,7 +142,7 @@ After extraction, identity links between extracted sources are proposed from tra
 - `handle_in_urls`: target username appears in both URL paths (username targets).
 - `title_mention`: target name appears in both titles (tiny weight; name-only pairs stay below threshold and produce no link).
 
-Links that reach `weak_possible` or `strong_possible` are stored with `status = proposed`, score, level and signal details. Clusters are computed **only** from links a human explicitly confirmed; proposed links never merge anything. Review from the CLI:
+Links that reach `weak_possible` or `strong_possible` are stored with `status = proposed`, score, level and signal details. Pairs whose only signals are `same_domain` + `title_mention` (e.g. two different pages on the same publisher site) are **not** proposed; a link needs at least one signal beyond those two. Clusters are computed **only** from links a human explicitly confirmed; proposed links never merge anything. Review from the CLI:
 
 ```bash
 osint-scraper identity list <session-id>                    # proposed links awaiting review
@@ -162,7 +162,7 @@ Every source gets a heuristic reliability tier and rationale, shown in the repor
 - `social_or_directory`: known social/directory platform list (LinkedIn, GitHub, X, Reddit, etc.).
 - `unclassified`: no heuristic matched — explicitly not rated.
 
-This is a modest domain-based heuristic, not an authority ranking. The **Contradictions** report section lists claim groups where the same normalised subject+predicate has different objects, with the sources involved (`report-v1`: `verification.contradictions`).
+This is a modest domain-based heuristic, not an authority ranking. The **Contradictions** report section lists functional claim groups where the same normalised subject+predicate has different objects, with the sources involved (`report-v1`: `verification.contradictions`). Multi-valued event/action predicates (e.g. multiple `announced` events over time) are not treated as contradictions.
 
 ## Sessions
 

@@ -28,6 +28,12 @@ With sources and evidence-backed claims in place, the next risks are: linking th
 - **Source reliability:** domain-based heuristic tiers with rationale: `primary` (target's own domain for domain/email targets), `official` (government/registry-style domains via pattern), `social_or_directory` (curated platform list), `unclassified` (explicitly not rated). Tiers do not feed confidence scores yet.
 - **Reports/JSON:** add source reliability, contradictions, identity links/clusters and summary counters; existing `report-v1` gains `identity`, `verification`, and per-source `reliability`.
 
+## Update after live TinyFish test (2026-12-25)
+
+- Pairs whose only signals are `same_domain` + `title_mention` are no longer proposed; a link needs at least one signal beyond those two (fixes same-publisher review-queue noise).
+- Contradiction detection is limited to functional predicates. Multi-valued event/action predicates (`announced`, `launched`, `released`, `published`, `acquired`, `joined`, `works at`, `graduated from`, `provides`/`offers`, etc.) are assessed per object and never marked conflicting for different objects.
+- A DNS resolution failure is classified as `fetch_failed` (not `blocked_policy`); policy blocking remains for non-public/disallowed addresses and URL-policy violations.
+
 ## Consequences
 
 - Deterministic-only runs now produce a small number of high-precision claims with verifiable quotes; broader recall still requires an LLM.
