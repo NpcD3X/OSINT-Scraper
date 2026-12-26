@@ -7,6 +7,7 @@ import asyncio
 import logging
 import random
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -41,6 +42,7 @@ from osint_scraper.domain.models import SessionRequest, Target, new_id, utcnow
 from osint_scraper.engine.budget import RunBudget
 from osint_scraper.engine.leads import (
     DiscoveredLead,
+    LeadCaps,
     discover_leads_from_text,
     discover_org_leads,
     expansion_query_for_lead,
@@ -825,8 +827,11 @@ class ResearchRunner:
         scope: SensitiveScope,
         stats: dict[str, int],
         existing_lead_keys: set[tuple[str, str]],
+        caps: LeadCaps,
     ) -> int:
         """Discover leads from freshly extracted sources; persist new ones as ``new``."""
+        if caps.max_per_source <= 0:
+            return 0
         extracted = [
             source
             for source in new_sources
@@ -850,6 +855,7 @@ class ResearchRunner:
                     final_url=source.final_url or source.url,
                     target=target,
                     scope=scope,
+                    caps=caps,
                 )
             )
         source_ids = {source.id for source in extracted}
@@ -858,14 +864,22 @@ class ResearchRunner:
             for finding in self._storage.list_findings(session_id)
             if finding.source_id in source_ids
         ]
-        candidates.extend(discover_org_leads(findings, target=target, source_ids=source_ids))
+        candidates.extend(
+            discover_org_leads(findings, target=target, source_ids=source_ids, caps=caps)
+        )
 
         added = 0
+        added_per_source: Counter[str] = Counter()
         for candidate in candidates:
             key = (candidate.kind, candidate.value_normalized)
             if key in existing_lead_keys:
                 continue
+            # Total per-source cap spans all kinds (including claim-organisation
+            # leads appended after text leads).
+            if added_per_source[candidate.source_id] >= caps.max_per_source:
+                continue
             existing_lead_keys.add(key)
+            added_per_source[candidate.source_id] += 1
             self._storage.add_lead(
                 LeadRow(
                     id=new_id("led"),
@@ -1035,6 +1049,15 @@ class ResearchRunner:
             threshold=self._config.research.near_duplicate_threshold,
             min_chars=self._config.research.near_duplicate_min_chars,
         )
+        lead_caps_config = self._config.research.lead_caps
+        lead_caps = LeadCaps(
+            max_per_source=lead_caps_config.max_per_source,
+            domain=lead_caps_config.domain,
+            handle=lead_caps_config.handle,
+            organisation=lead_caps_config.organisation,
+            email=lead_caps_config.email,
+            phone=lead_caps_config.phone,
+        )
         content_lock = asyncio.Lock()
         set_attempt_sink = getattr(self._extractor, "set_attempt_sink", None)
         if callable(set_attempt_sink):
@@ -1193,6 +1216,7 @@ class ResearchRunner:
                     scope=scope,
                     stats=stats,
                     existing_lead_keys=existing_lead_keys,
+                    caps=lead_caps,
                 )
                 if round_number >= budget.max_expansion_rounds:
                     # Leads from the final allowed round are recorded but not expanded.

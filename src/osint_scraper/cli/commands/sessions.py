@@ -17,6 +17,7 @@ from rich.table import Table
 from osint_scraper.cli.commands.common import fail, print_terminal_report
 from osint_scraper.cli.io import write_private_bytes, write_private_file
 from osint_scraper.cli.runtime import build_runtime
+from osint_scraper.engine.leads import dismiss_lead, restore_lead
 from osint_scraper.errors import OsintScraperError
 from osint_scraper.evidence.archive import export_session_archive, verify_session_archive
 from osint_scraper.reporting.builder import build_report
@@ -228,26 +229,52 @@ def verify_archive(
     fail(f"Archive verification failed with {len(result.errors)} error(s).")
 
 
+_LEAD_STATUS_FILTERS = ("all", "new", "used", "dismissed")
+
+
 @sessions_app.command("leads")
 def list_leads(
     session_id: str = typer.Argument(..., help="Session ID."),
+    status: Annotated[
+        str,
+        typer.Option(
+            "--status",
+            "-s",
+            help="Filter by lead status: all (default), new, used, or dismissed.",
+        ),
+    ] = "all",
 ) -> None:
-    """List discovered leads and whether they were used for expansion queries."""
+    """Review discovered leads, their status and dismissal reasons."""
+    status_filter = status.strip().lower()
+    if status_filter not in _LEAD_STATUS_FILTERS:
+        fail("--status must be one of: all, new, used, dismissed.", code=2)
     try:
         runtime = build_runtime()
     except OsintScraperError as exc:
         fail(str(exc))
     session = runtime.storage.get_session(session_id)
     if session is None:
+        runtime.close()
         fail(f"No research session with id {session_id!r}.")
-    report = build_report(
-        runtime.storage,
-        session_id,
-        include_sensitive=session.sensitive_scope == "full",
-    )
+    try:
+        report = build_report(
+            runtime.storage,
+            session_id,
+            include_sensitive=session.sensitive_scope == "full",
+        )
+    finally:
+        runtime.close()
     console = Console()
-    if not report.leads:
-        console.print("No leads were discovered for this session.")
+    leads = [
+        lead
+        for lead in report.leads
+        if status_filter == "all" or lead.status == status_filter
+    ]
+    if not leads:
+        if report.leads and status_filter != "all":
+            console.print(f"No leads with status '{status_filter}' for this session.")
+        else:
+            console.print("No leads were discovered for this session.")
         return
     table = Table(title="Discovered leads (search candidates, not confirmed identities)")
     table.add_column("Lead ID", style="bold")
@@ -256,8 +283,11 @@ def list_leads(
     table.add_column("Value")
     table.add_column("Source ID")
     table.add_column("Created")
-    for lead in report.leads:
+    table.add_column("Reviewed")
+    table.add_column("Review reason")
+    for lead in leads:
         created = lead.created_at.strftime("%Y-%m-%d %H:%M") if lead.created_at else "-"
+        reviewed = lead.reviewed_at.strftime("%Y-%m-%d %H:%M") if lead.reviewed_at else "-"
         table.add_row(
             escape(lead.id),
             escape(lead.kind),
@@ -265,12 +295,69 @@ def list_leads(
             escape(lead.value_display),
             escape(lead.source_id or "-"),
             escape(created),
+            escape(reviewed),
+            escape(lead.reason or "-"),
         )
     console.print(table)
     console.print(
         "[dim]Expansion rounds and per-round query caps come from the depth preset and "
         "[research] max_expansion_queries_per_round; leads marked 'new' were not used "
-        "(round/query/budget caps or duplicate query).[/dim]"
+        "(round/query/budget caps or duplicate query). Dismiss unused leads with "
+        "`sessions dismiss-lead <lead-id> [--reason ...]`; restore with "
+        "`sessions restore-lead <lead-id>`.[/dim]"
+    )
+
+
+@sessions_app.command("dismiss-lead")
+def dismiss_lead_command(
+    lead_id: str = typer.Argument(..., help="Lead ID."),
+    reason: Annotated[
+        str | None,
+        typer.Option("--reason", "-r", help="Optional review reason (max 500 characters)."),
+    ] = None,
+) -> None:
+    """Dismiss an unused lead so it is excluded from future expansion."""
+    try:
+        runtime = build_runtime()
+    except OsintScraperError as exc:
+        fail(str(exc))
+    try:
+        try:
+            lead = dismiss_lead(runtime.storage, lead_id, reason=reason)
+        except KeyError as exc:
+            fail(str(exc.args[0]) if exc.args else f"Unknown lead: {lead_id}")
+        except ValueError as exc:
+            fail(str(exc))
+    finally:
+        runtime.close()
+    Console().print(
+        f"[green]Lead {escape(lead.id)} dismissed[/green] "
+        f"(kind={escape(lead.kind)}, status={escape(lead.status)}, "
+        f"reason={'set' if lead.reason else 'none'})."
+    )
+
+
+@sessions_app.command("restore-lead")
+def restore_lead_command(
+    lead_id: str = typer.Argument(..., help="Lead ID."),
+) -> None:
+    """Restore a dismissed lead to status 'new'."""
+    try:
+        runtime = build_runtime()
+    except OsintScraperError as exc:
+        fail(str(exc))
+    try:
+        try:
+            lead = restore_lead(runtime.storage, lead_id)
+        except KeyError as exc:
+            fail(str(exc.args[0]) if exc.args else f"Unknown lead: {lead_id}")
+        except ValueError as exc:
+            fail(str(exc))
+    finally:
+        runtime.close()
+    Console().print(
+        f"[green]Lead {escape(lead.id)} restored to new[/green] "
+        f"(kind={escape(lead.kind)}, status={escape(lead.status)})."
     )
 
 

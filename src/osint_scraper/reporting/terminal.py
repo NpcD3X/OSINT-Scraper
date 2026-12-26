@@ -159,6 +159,7 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
         ltable.add_column("Status")
         ltable.add_column("Value")
         ltable.add_column("Source ID")
+        ltable.add_column("Review reason")
         for lead in report.leads:
             ltable.add_row(
                 escape(lead.id),
@@ -166,6 +167,7 @@ def render_terminal(report: ReportData, *, console: Console | None = None) -> No
                 escape(lead.status),
                 escape(lead.value_display),
                 escape(lead.source_id or "-"),
+                escape(lead.reason or "-"),
             )
         console.print(ltable)
         if any(lead.redacted for lead in report.leads):

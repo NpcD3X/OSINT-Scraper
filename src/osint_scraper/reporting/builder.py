@@ -82,7 +82,9 @@ class LeadView:
     value_normalized: str
     value_display: str
     status: str
+    reason: str | None
     created_at: datetime | None
+    reviewed_at: datetime | None
     redacted: bool = False
 
 
@@ -237,7 +239,9 @@ def _lead_view(row: LeadRow, *, include_sensitive: bool) -> LeadView:
         value_normalized=REDACTED_SENSITIVE if redact else row.value_normalized,
         value_display=REDACTED_SENSITIVE if redact else row.value_display,
         status=row.status,
+        reason=row.reason,
         created_at=row.created_at,
+        reviewed_at=row.reviewed_at,
         redacted=redact,
     )
 

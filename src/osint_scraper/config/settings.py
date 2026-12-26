@@ -59,6 +59,19 @@ class RetrySettings(BaseModel):
     circuit_cooldown_seconds: float = Field(default=60.0, ge=0, le=3600)
 
 
+class LeadDiscoveryCaps(BaseModel):
+    """Per-source discovery caps for each lead kind and in total."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_per_source: int = Field(default=20, ge=0, le=100)
+    domain: int = Field(default=4, ge=0, le=50)
+    handle: int = Field(default=4, ge=0, le=50)
+    organisation: int = Field(default=4, ge=0, le=50)
+    email: int = Field(default=3, ge=0, le=50)
+    phone: int = Field(default=3, ge=0, le=50)
+
+
 class ResearchSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -68,6 +81,7 @@ class ResearchSettings(BaseModel):
     near_duplicate_threshold: float = Field(default=0.92, ge=0, le=1)
     near_duplicate_min_chars: int = Field(default=200, ge=0, le=1_000_000)
     max_expansion_queries_per_round: int = Field(default=5, ge=0, le=50)
+    lead_caps: LeadDiscoveryCaps = Field(default_factory=LeadDiscoveryCaps)
     retry: RetrySettings = Field(default_factory=RetrySettings)
     http: HttpSettings = Field(default_factory=HttpSettings)
     depth_presets: dict[str, DepthSettings] = Field(

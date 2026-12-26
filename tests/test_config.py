@@ -36,6 +36,35 @@ def test_defaults_have_expected_presets_and_providers() -> None:
     assert config.research.retry.circuit_failure_threshold == 5
     assert config.providers["ollama"].pricing.per_call_usd == 0.0
     assert config.providers["tavily"].pricing.per_call_usd is None
+    caps = config.research.lead_caps
+    assert (
+        caps.max_per_source,
+        caps.domain,
+        caps.handle,
+        caps.organisation,
+        caps.email,
+        caps.phone,
+    ) == (20, 4, 4, 4, 3, 3)
+    assert config.research.max_expansion_queries_per_round == 5
+
+
+def test_lead_caps_partial_override_and_validation(paths: AppPaths) -> None:
+    paths.config_file.write_text(
+        "[research.lead_caps]\ndomain = 1\nhandle = 0\nphone = 0\n", encoding="utf-8"
+    )
+    loaded = load_config(paths)
+    caps = loaded.research.lead_caps
+    assert (caps.domain, caps.handle, caps.phone) == (1, 0, 0)
+    # Omitted per-kind/total values fall back to defaults rather than zero.
+    assert (caps.organisation, caps.email, caps.max_per_source) == (4, 3, 20)
+    assert "[research.lead_caps]" in config_to_toml(loaded)
+
+    paths.config_file.write_text("[research.lead_caps]\ndomain = -1\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="lead_caps"):
+        load_config(paths)
+    paths.config_file.write_text("[research.lead_caps]\nunknown = 1\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="lead_caps"):
+        load_config(paths)
 
 
 def test_paths_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

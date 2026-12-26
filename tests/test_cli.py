@@ -1146,3 +1146,128 @@ def test_sessions_leads_cli_shows_statuses_and_full_scope_values(
     result = runner.invoke(app, ["sessions", "leads", "ses_unknown"])
     assert result.exit_code == 1
     assert "No research session" in _output(result)
+
+
+def test_sessions_lead_review_cli_dismiss_restore_and_filters(
+    cli_env: AppPaths,
+) -> None:
+    from osint_scraper.domain.enums import (
+        ResearchPurpose,
+        SensitiveScope,
+        SessionStatus,
+        SubjectRelationship,
+        TargetKind,
+    )
+    from osint_scraper.storage.models import LeadRow, SessionRow
+
+    storage = _db(cli_env)
+    storage.add_session(
+        SessionRow(
+            id="ses_cli_review",
+            target_kind=TargetKind.PERSON.value,
+            target_value="Alice Example",
+            purpose=ResearchPurpose.PERSONAL_AUDIT.value,
+            relationship=SubjectRelationship.SELF.value,
+            depth="standard",
+            sensitive_consent=False,
+            sensitive_scope=SensitiveScope.NONE.value,
+            jurisdiction="GDPR",
+            status=SessionStatus.COMPLETED.value,
+        )
+    )
+    for lead_id, kind, value, status in (
+        ("led_new", "domain", "partner.org", "new"),
+        ("led_used", "handle", "alice_dev", "used"),
+        ("led_old", "organisation", "example corp", "dismissed"),
+    ):
+        storage.add_lead(
+            LeadRow(
+                id=lead_id,
+                session_id="ses_cli_review",
+                source_id=None,
+                kind=kind,
+                value_normalized=value,
+                value_display=f"@{value}" if kind == "handle" else value,
+                status=status,
+            )
+        )
+    storage.database.close()
+
+    result = runner.invoke(
+        app, ["sessions", "dismiss-lead", "led_new", "--reason", "wrong  person"]
+    )
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "Lead led_new dismissed" in text
+    assert "status=dismissed" in text
+
+    storage = _db(cli_env)
+    dismissed = storage.get_lead("led_new")
+    assert dismissed is not None
+    assert dismissed.status == "dismissed"
+    assert dismissed.reason == "wrong person"
+    assert dismissed.reviewed_at is not None
+    assert storage.list_audit_events("ses_cli_review")[-1].event == "lead_dismissed"
+    storage.database.close()
+
+    # Review filters and displays the dismissal reason.
+    result = runner.invoke(app, ["sessions", "leads", "ses_cli_review", "--status", "dismissed"])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "led_new" in text and "led_old" in text
+    assert "wrong person" in text
+    assert "led_used" not in text
+
+    result = runner.invoke(app, ["sessions", "leads", "ses_cli_review", "--status", "used"])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "led_used" in text and "led_new" not in text
+
+    result = runner.invoke(app, ["sessions", "leads", "ses_cli_review", "-s", "new"])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "No leads with status 'new'" in text
+
+    result = runner.invoke(app, ["sessions", "leads", "ses_cli_review", "--status", "bogus"])
+    assert result.exit_code == 2
+    assert "--status must be one of" in _output(result)
+
+    # Already dismissed without a new reason is idempotent and succeeds.
+    result = runner.invoke(app, ["sessions", "dismiss-lead", "led_new"])
+    assert result.exit_code == 0, _output(result)
+
+    # Restore returns the lead to "new" and clears the reason.
+    result = runner.invoke(app, ["sessions", "restore-lead", "led_new"])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "restored to new" in text
+    storage = _db(cli_env)
+    restored = storage.get_lead("led_new")
+    assert restored is not None
+    assert restored.status == "new"
+    assert restored.reason is None
+    assert storage.list_audit_events("ses_cli_review")[-1].event == "lead_restored"
+
+    result = runner.invoke(app, ["sessions", "leads", "ses_cli_review", "--status", "new"])
+    text = _output(result)
+    assert result.exit_code == 0, text
+    assert "led_new" in text and "led_old" not in text
+
+    # Negative paths: used lead cannot be dismissed, non-dismissed cannot be restored.
+    result = runner.invoke(app, ["sessions", "dismiss-lead", "led_used"])
+    assert result.exit_code == 1
+    assert "already used" in _output(result)
+    result = runner.invoke(app, ["sessions", "restore-lead", "led_used"])
+    assert result.exit_code == 1
+    assert "Only dismissed leads" in _output(result)
+    result = runner.invoke(app, ["sessions", "dismiss-lead", "led_missing"])
+    assert result.exit_code == 1
+    assert "Unknown lead" in _output(result)
+    result = runner.invoke(app, ["sessions", "restore-lead", "led_missing"])
+    assert result.exit_code == 1
+    assert "Unknown lead" in _output(result)
+    result = runner.invoke(
+        app, ["sessions", "dismiss-lead", "led_new", "--reason", "x" * 501]
+    )
+    assert result.exit_code == 1
+    assert "500 characters" in _output(result)

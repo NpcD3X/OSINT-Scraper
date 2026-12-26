@@ -28,21 +28,23 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import unquote, urlsplit
 
 from osint_scraper.content.canonical import registered_domain
 from osint_scraper.content.detectors.pii import detect_pii
-from osint_scraper.domain.enums import LeadKind, PiiCategory, SensitiveScope, TargetKind
-from osint_scraper.domain.models import Target
+from osint_scraper.domain.enums import (
+    LeadKind,
+    LeadStatus,
+    PiiCategory,
+    SensitiveScope,
+    TargetKind,
+)
+from osint_scraper.domain.models import Target, utcnow
 from osint_scraper.engine.queries import PlannedQuery, _quote
 from osint_scraper.extraction.claims import REDACTED_MARKER
 from osint_scraper.storage.models import FindingRow, LeadRow
-
-MAX_LEADS_PER_SOURCE = 12
-MAX_DOMAIN_LEADS_PER_SOURCE = 4
-MAX_HANDLE_LEADS_PER_SOURCE = 4
-MAX_ORG_LEADS_PER_SOURCE = 4
-MAX_SENSITIVE_LEADS_PER_SOURCE = 3
+from osint_scraper.storage.repository import Storage
 
 # TLD-like file extensions that appear in text ("report.pdf", "main.py") and
 # should not be mistaken for domains even when the suffix is a real ccTLD.
@@ -131,6 +133,18 @@ _URL_RESERVED = {
 _URL_RESERVED["twitter.com"] = _URL_RESERVED["x.com"]
 
 _ORG_WORD_RE = re.compile(r"[A-Za-z][A-Za-z&'.-]*")
+
+
+@dataclass(frozen=True)
+class LeadCaps:
+    """Per-source discovery caps (config mirrors these in ``research.lead_caps``)."""
+
+    max_per_source: int = 20
+    domain: int = 4
+    handle: int = 4
+    organisation: int = 4
+    email: int = 3
+    phone: int = 3
 
 
 @dataclass(frozen=True)
@@ -229,9 +243,13 @@ def discover_leads_from_text(
     final_url: str | None,
     target: Target,
     scope: SensitiveScope,
+    caps: LeadCaps | None = None,
 ) -> list[DiscoveredLead]:
     """Find bounded public leads (and full-scope email/phone leads) in one page."""
     if not text:
+        return []
+    limits = caps or LeadCaps()
+    if limits.max_per_source <= 0:
         return []
     leads: list[DiscoveredLead] = []
     seen: set[tuple[str, str]] = set()
@@ -276,7 +294,7 @@ def discover_leads_from_text(
     )
     added_domains = 0
     for domain in domain_candidates:
-        if added_domains >= MAX_DOMAIN_LEADS_PER_SOURCE:
+        if added_domains >= limits.domain:
             break
         if domain in target_domains or domain in _DOMAIN_DENYLIST:
             continue
@@ -305,7 +323,7 @@ def discover_leads_from_text(
                     handle_candidates.append(normalized_handle)
     added_handles = 0
     for handle in handle_candidates:
-        if added_handles >= MAX_HANDLE_LEADS_PER_SOURCE:
+        if added_handles >= limits.handle:
             break
         if handle in (target_handle, target_value):
             continue
@@ -320,7 +338,7 @@ def discover_leads_from_text(
         phones = 0
         for detection in detect_pii(text):
             if detection.category is PiiCategory.PERSONAL_EMAIL:
-                if emails >= MAX_SENSITIVE_LEADS_PER_SOURCE:
+                if emails >= limits.email:
                     continue
                 normalized_email = detection.value.strip().lower()
                 if normalized_email == target_value:
@@ -328,7 +346,7 @@ def discover_leads_from_text(
                 if add(LeadKind.EMAIL.value, normalized_email, normalized_email):
                     emails += 1
             elif detection.category is PiiCategory.PHONE:
-                if phones >= MAX_SENSITIVE_LEADS_PER_SOURCE:
+                if phones >= limits.phone:
                     continue
                 digits = re.sub(r"\D", "", detection.value)
                 if len(digits) < 7:
@@ -336,7 +354,7 @@ def discover_leads_from_text(
                 if add(LeadKind.PHONE.value, digits, detection.value):
                     phones += 1
 
-    return leads[:MAX_LEADS_PER_SOURCE]
+    return leads[: limits.max_per_source]
 
 
 def discover_org_leads(
@@ -344,8 +362,12 @@ def discover_org_leads(
     *,
     target: Target,
     source_ids: Iterable[str],
+    caps: LeadCaps | None = None,
 ) -> list[DiscoveredLead]:
     """Derive organisation leads from claim objects for selected predicates."""
+    limits = caps or LeadCaps()
+    if limits.max_per_source <= 0 or limits.organisation <= 0:
+        return []
     allowed_sources = set(source_ids)
     target_norm = " ".join(target.normalized.split()).casefold()
     leads: list[DiscoveredLead] = []
@@ -377,7 +399,7 @@ def discover_org_leads(
         normalized = cleaned.casefold()
         if normalized in seen:
             continue
-        if per_source[finding.source_id] >= MAX_ORG_LEADS_PER_SOURCE:
+        if per_source[finding.source_id] >= limits.organisation:
             continue
         seen.add(normalized)
         per_source[finding.source_id] += 1
@@ -389,7 +411,7 @@ def discover_org_leads(
                 source_id=finding.source_id,
             )
         )
-    return leads[:MAX_LEADS_PER_SOURCE]
+    return leads
 
 
 def normalize_query_key(text: str) -> str:
@@ -438,3 +460,99 @@ def expansion_query_for_lead(
         lead_id=lead.id,
         expansion_round=round_number,
     )
+
+
+def _clean_review_reason(reason: str | None) -> str | None:
+    if reason is None:
+        return None
+    cleaned = " ".join(reason.split())
+    if not cleaned:
+        return None
+    if len(cleaned) > 500:
+        raise ValueError("Lead review reason must be 500 characters or fewer.")
+    return cleaned
+
+
+def dismiss_lead(
+    storage: Storage,
+    lead_id: str,
+    *,
+    reason: str | None = None,
+    now: datetime | None = None,
+) -> LeadRow:
+    """Dismiss an unused (``new``) lead so it is excluded from future expansion.
+
+    Used leads already produced expansion queries and cannot be dismissed (the
+    query history stays truthful). Audit events record identifiers and the
+    user-supplied review reason only — never the lead value.
+    """
+    lead = storage.get_lead(lead_id)
+    if lead is None:
+        raise KeyError(f"Unknown lead: {lead_id}")
+    if lead.status == LeadStatus.USED.value:
+        raise ValueError(
+            "Lead already used for an expansion query; only unused 'new' or dismissed "
+            "leads can be dismissed."
+        )
+    cleaned = _clean_review_reason(reason)
+    if lead.status == LeadStatus.DISMISSED.value and (
+        cleaned is None or cleaned == lead.reason
+    ):
+        return lead
+    previous = lead.status
+    timestamp = now or utcnow()
+    fields: dict[str, object] = {
+        "status": LeadStatus.DISMISSED.value,
+        "reviewed_at": timestamp,
+    }
+    if cleaned is not None:
+        fields["reason"] = cleaned
+    storage.update_lead(lead_id, **fields)
+    storage.add_audit_event(
+        "lead_dismissed",
+        session_id=lead.session_id,
+        details={
+            "lead_id": lead_id,
+            "kind": lead.kind,
+            "from_status": previous,
+            "reason": cleaned,
+        },
+    )
+    updated = storage.get_lead(lead_id)
+    assert updated is not None  # pragma: no cover - row exists (update succeeded)
+    return updated
+
+
+def restore_lead(
+    storage: Storage,
+    lead_id: str,
+    *,
+    now: datetime | None = None,
+) -> LeadRow:
+    """Return a dismissed lead to ``new`` so it is eligible for future expansion."""
+    lead = storage.get_lead(lead_id)
+    if lead is None:
+        raise KeyError(f"Unknown lead: {lead_id}")
+    if lead.status != LeadStatus.DISMISSED.value:
+        raise ValueError(
+            f"Only dismissed leads can be restored (lead {lead_id} is '{lead.status}')."
+        )
+    timestamp = now or utcnow()
+    storage.update_lead(
+        lead_id,
+        status=LeadStatus.NEW.value,
+        reason=None,
+        reviewed_at=timestamp,
+    )
+    storage.add_audit_event(
+        "lead_restored",
+        session_id=lead.session_id,
+        details={
+            "lead_id": lead_id,
+            "kind": lead.kind,
+            "previous_reason": lead.reason,
+        },
+    )
+    updated = storage.get_lead(lead_id)
+    assert updated is not None  # pragma: no cover - row exists (update succeeded)
+    return updated

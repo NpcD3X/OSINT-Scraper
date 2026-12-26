@@ -4,14 +4,16 @@ from __future__ import annotations
 import io
 import json
 
+import pytest
 from rich.console import Console
 
-from osint_scraper.config.settings import AppConfig
+from osint_scraper.config.settings import AppConfig, ProviderPricing, ProviderSettings
 from osint_scraper.domain.enums import (
     Depth,
     LeadStatus,
     ProviderKind,
     ResearchPurpose,
+    SensitiveScope,
     SessionStatus,
     SubjectRelationship,
     TargetKind,
@@ -461,3 +463,219 @@ async def test_full_scope_sensitive_leads_are_expanded_and_redacted_by_default(
     assert "alice@example.org" in full_json
     assert "+44 20 7946 0958" in full_json
     assert 'site:partner.org "Alice Example"' in search.queries
+
+
+async def test_per_kind_and_total_discovery_caps_apply_before_expansion(
+    storage: Storage, blobs: BlobStore
+) -> None:
+    config = _config()
+    config.research.lead_caps.domain = 1
+    config.research.lead_caps.organisation = 0
+    search = _search({STANDARD_FIRST_QUERY: [SearchHit(title="Profile", url=SEED_URL)]})
+    extractor = _MapExtractor({SEED_URL: SEED_TEXT})
+    summary = await _runner(storage, blobs, config, search, extractor).run(
+        _request(depth=Depth.STANDARD, consent=False)
+    )
+    assert summary.status is SessionStatus.COMPLETED
+    assert summary.expansion_queries_run == 2  # one domain (of two) + handle; no org
+    assert summary.leads_discovered == 2
+    assert summary.leads_used == 2
+    leads = storage.list_leads(summary.session_id)
+    assert {(lead.kind, lead.value_normalized) for lead in leads} == {
+        ("domain", "example.net"),
+        ("handle", "alice_dev"),
+    }
+    # Second domain and the claim-derived organisation were suppressed by caps.
+    assert 'site:partner.org "Alice Example"' not in search.queries
+    assert '"Alice Example" "Example Corp"' not in search.queries
+
+    # Total per-source cap applies across all kinds (first discovered lead wins).
+    config2 = _config()
+    config2.research.lead_caps.max_per_source = 1
+    search2 = _search({STANDARD_FIRST_QUERY: [SearchHit(title="Profile", url=SEED_URL)]})
+    summary2 = await _runner(storage, blobs, config2, search2, extractor).run(
+        _request(depth=Depth.STANDARD, consent=False)
+    )
+    assert summary2.status is SessionStatus.COMPLETED
+    assert summary2.leads_discovered == 1
+    assert summary2.leads_used == 1
+    leads2 = storage.list_leads(summary2.session_id)
+    assert [(lead.kind, lead.value_normalized) for lead in leads2] == [
+        ("domain", "example.net")
+    ]
+    expansion2 = [
+        query.query_text
+        for query in storage.list_queries(summary2.session_id)
+        if query.family.startswith("expansion_")
+    ]
+    assert expansion2 == ['site:example.net "Alice Example"']
+
+
+async def test_only_new_leads_are_selected_for_expansion(
+    storage: Storage, blobs: BlobStore
+) -> None:
+    from osint_scraper.storage.models import LeadRow, SessionRow
+
+    config = _config()
+    search = _search({})
+    runner = _runner(storage, blobs, config, search, _MapExtractor({}))
+    storage.add_session(
+        SessionRow(
+            id="ses_lead_selection",
+            target_kind=TargetKind.PERSON.value,
+            target_value="Alice Example",
+            purpose=ResearchPurpose.PERSONAL_AUDIT.value,
+            relationship=SubjectRelationship.SELF.value,
+            depth=Depth.STANDARD.value,
+            sensitive_consent=False,
+            sensitive_scope=SensitiveScope.NONE.value,
+            jurisdiction="GDPR",
+            status=SessionStatus.COMPLETED.value,
+        )
+    )
+    for lead_id, status, domain in (
+        ("led_new", LeadStatus.NEW.value, "partner.org"),
+        ("led_dismissed", LeadStatus.DISMISSED.value, "dismissed.org"),
+        ("led_used", LeadStatus.USED.value, "used.org"),
+    ):
+        storage.add_lead(
+            LeadRow(
+                id=lead_id,
+                session_id="ses_lead_selection",
+                source_id=None,
+                kind="domain",
+                value_normalized=domain,
+                value_display=domain,
+                status=status,
+                reason="noise" if status == LeadStatus.DISMISSED.value else None,
+            )
+        )
+    seen: set[str] = set()
+    queries = runner._next_expansion_queries(
+        session_id="ses_lead_selection",
+        target=Target(kind=TargetKind.PERSON, value="Alice Example"),
+        per_round_cap=5,
+        round_number=1,
+        seen_query_keys=seen,
+    )
+    assert [(query.text, query.lead_id, query.family) for query in queries] == [
+        ('site:partner.org "Alice Example"', "led_new", "expansion_domain")
+    ]
+
+
+async def test_page_budget_interrupts_deep_expansion_chain_and_marks_partial(
+    storage: Storage, blobs: BlobStore
+) -> None:
+    config = _config()
+    # 2 pages are allowed: seed page (round 0) + alpha page (round 1). The beta hit
+    # in round 2 cannot be fetched, so expansion stops and the session is partial.
+    config.research.depth_presets["deep"].max_pages = 2
+    target = Target(kind=TargetKind.DOMAIN, value="target.example")
+    seed_url = "https://target.example/start"
+    routes = {
+        '"target.example"': [SearchHit(title="Start", url=seed_url)],
+        'site:alpha.example "target.example"': [
+            SearchHit(title="Alpha", url="https://alpha.example/page")
+        ],
+        'site:beta.example "target.example"': [
+            SearchHit(title="Beta", url="https://beta.example/page")
+        ],
+        'site:gamma.example "target.example"': [
+            SearchHit(title="Gamma", url="https://gamma.example/page")
+        ],
+    }
+    pages = {
+        seed_url: "Profile page for target.example. Partner site: alpha.example.",
+        "https://alpha.example/page": "Alpha page for target.example. Next partner: beta.example.",
+        "https://beta.example/page": "Beta page for target.example. Next partner: gamma.example.",
+        "https://gamma.example/page": "Gamma page for target.example. Next partner: delta.example.",
+    }
+    search = _search(routes)
+    summary = await _runner(
+        storage, blobs, config, search, _MapExtractor(pages)
+    ).run(_request(depth=Depth.DEEP, consent=False, target=target))
+
+    assert summary.status is SessionStatus.PARTIAL
+    assert summary.hit_limit is True
+    assert summary.pages_attempted == 2
+    assert summary.queries_run == 10  # 8 initial + site:alpha + site:beta
+    assert summary.expansion_rounds_run == 2
+    assert summary.expansion_queries_run == 2
+    assert summary.leads_discovered == 2  # alpha + beta; beta page was never fetched
+    assert summary.leads_used == 2
+    assert summary.sources_extracted == 2
+    leads = [
+        (lead.value_normalized, lead.status)
+        for lead in storage.list_leads(summary.session_id)
+    ]
+    assert leads == [
+        ("alpha.example", LeadStatus.USED.value),
+        ("beta.example", LeadStatus.USED.value),
+    ]
+    assert 'site:beta.example "target.example"' in search.queries
+    assert 'site:gamma.example "target.example"' not in search.queries
+    rounds = [
+        event.details["round"]
+        for event in storage.list_audit_events(summary.session_id)
+        if event.event == "lead_expansion_round"
+    ]
+    assert rounds == [1, 2]
+
+
+async def test_cost_cap_blocks_next_expansion_round_and_marks_partial(
+    storage: Storage, blobs: BlobStore
+) -> None:
+    config = _config()
+    config.providers["mock"] = ProviderSettings(
+        enabled=True, pricing=ProviderPricing(per_call_usd=1.0)
+    )
+    config.budget.per_run_usd = 9.0  # 8 initial queries + 1 expansion query
+    target = Target(kind=TargetKind.DOMAIN, value="target.example")
+    seed_url = "https://target.example/start"
+    routes = {
+        '"target.example"': [SearchHit(title="Start", url=seed_url)],
+        'site:alpha.example "target.example"': [
+            SearchHit(title="Alpha", url="https://alpha.example/page")
+        ],
+        'site:beta.example "target.example"': [
+            SearchHit(title="Beta", url="https://beta.example/page")
+        ],
+    }
+    pages = {
+        seed_url: "Profile page for target.example. Partner site: alpha.example.",
+        "https://alpha.example/page": "Alpha page for target.example. Next partner: beta.example.",
+        "https://beta.example/page": "Beta page for target.example. Next partner: gamma.example.",
+    }
+    search = _search(routes)
+    summary = await _runner(
+        storage, blobs, config, search, _MapExtractor(pages)
+    ).run(_request(depth=Depth.DEEP, consent=False, target=target))
+
+    assert summary.status is SessionStatus.PARTIAL
+    assert summary.hit_limit is True
+    assert summary.cost_limit_reached is True
+    assert summary.cost_usd == pytest.approx(9.0)
+    assert summary.max_cost_usd == pytest.approx(9.0)
+    assert summary.cost_warnings == ()
+    assert summary.queries_run == 9  # 8 initial + site:alpha; site:beta is not run
+    assert summary.expansion_rounds_run == 1
+    assert summary.expansion_queries_run == 1
+    assert summary.leads_discovered == 2  # alpha used; beta discovered from round 1
+    assert summary.leads_used == 1
+    leads = [
+        (lead.value_normalized, lead.status)
+        for lead in storage.list_leads(summary.session_id)
+    ]
+    assert leads == [
+        ("alpha.example", LeadStatus.USED.value),
+        ("beta.example", LeadStatus.NEW.value),
+    ]
+    assert 'site:beta.example "target.example"' not in search.queries
+    rounds = [
+        event.details
+        for event in storage.list_audit_events(summary.session_id)
+        if event.event == "lead_expansion_round"
+    ]
+    assert len(rounds) == 1
+    assert rounds[0]["round"] == 1
+    assert rounds[0]["queries"] == 1

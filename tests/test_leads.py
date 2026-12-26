@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
+from collections import Counter
+from datetime import UTC, datetime
+
+import pytest
+
 from osint_scraper.domain.enums import (
     FindingCategory,
     LeadKind,
+    LeadStatus,
     SensitiveScope,
     Sensitivity,
     TargetKind,
@@ -11,12 +17,16 @@ from osint_scraper.domain.enums import (
 )
 from osint_scraper.domain.models import Target
 from osint_scraper.engine.leads import (
+    LeadCaps,
     discover_leads_from_text,
     discover_org_leads,
+    dismiss_lead,
     expansion_query_for_lead,
     normalize_query_key,
+    restore_lead,
 )
-from osint_scraper.storage.models import FindingRow, LeadRow
+from osint_scraper.storage.models import FindingRow, LeadRow, SessionRow
+from osint_scraper.storage.repository import Storage
 
 TARGET = Target(kind=TargetKind.PERSON, value="Alice Example")
 
@@ -222,3 +232,203 @@ def test_expansion_query_templates_and_invalid_leads() -> None:
     ):
         assert expansion_query_for_lead(bad, target, round_number=1) is None
     assert normalize_query_key('  "Alice   Example" ') == '"alice example"'
+
+
+def test_per_kind_and_total_discovery_caps_are_enforced() -> None:
+    text = (
+        "Domains: one.example, two.example, three.example. "
+        "Handles: @alpha_dev, @beta_dev, @gamma_dev. "
+        "Emails: alice@example.org, bob@example.org, carol@example.org. "
+        "Phone: +44 20 7946 0958. "
+    )
+    limited = discover_leads_from_text(
+        text,
+        source_id="s",
+        final_url=None,
+        target=TARGET,
+        scope=SensitiveScope.FULL,
+        caps=LeadCaps(domain=2, handle=1, email=1, phone=0, max_per_source=20),
+    )
+    counts = Counter(lead.kind for lead in limited)
+    assert counts == {"domain": 2, "handle": 1, "email": 1}
+    # Equal-frequency domains are ordered alphabetically before the cap is applied.
+    assert [lead.value_normalized for lead in limited if lead.kind == "domain"] == [
+        "one.example",
+        "three.example",
+    ]
+    assert [lead.value_normalized for lead in limited if lead.kind == "handle"] == [
+        "alpha_dev",
+    ]
+    assert [lead.value_normalized for lead in limited if lead.kind == "email"] == [
+        "alice@example.org",
+    ]
+
+    no_kinds = discover_leads_from_text(
+        text,
+        source_id="s",
+        final_url=None,
+        target=TARGET,
+        scope=SensitiveScope.FULL,
+        caps=LeadCaps(domain=0, handle=0, email=0, phone=0, max_per_source=20),
+    )
+    assert no_kinds == []
+
+    total_capped = discover_leads_from_text(
+        text,
+        source_id="s",
+        final_url=None,
+        target=TARGET,
+        scope=SensitiveScope.FULL,
+        caps=LeadCaps(max_per_source=2),
+    )
+    assert len(total_capped) == 2
+    assert all(lead.kind == "domain" for lead in total_capped)
+
+    phone_capped = discover_leads_from_text(
+        "Call +44 20 7946 0958 or +44 20 7946 0957. Reach alice@example.org.",
+        source_id="s",
+        final_url=None,
+        target=TARGET,
+        scope=SensitiveScope.FULL,
+        caps=LeadCaps(email=0, phone=1),
+    )
+    assert Counter(lead.kind for lead in phone_capped) == {"phone": 1}
+
+    def org_finding(finding_id: str, obj: str) -> FindingRow:
+        return FindingRow(
+            id=finding_id,
+            session_id="ses",
+            source_id="s1",
+            category=FindingCategory.EMPLOYMENT.value,
+            sensitivity=Sensitivity.PROFESSIONAL.value,
+            text="Alice Example — works at — " + obj,
+            confidence=0.7,
+            verification_status=VerificationStatus.DIRECTLY_SUPPORTED.value,
+            extraction_method="deterministic",
+            claim_subject="Alice Example",
+            claim_predicate="works at",
+            claim_object=obj,
+        )
+
+    org_findings = [
+        org_finding("f1", "Org One"),
+        org_finding("f2", "Org Two"),
+        org_finding("f3", "Org Three"),
+    ]
+    capped_orgs = discover_org_leads(
+        org_findings,
+        target=TARGET,
+        source_ids={"s1"},
+        caps=LeadCaps(organisation=1),
+    )
+    assert [lead.value_display for lead in capped_orgs] == ["Org One"]
+    assert (
+        discover_org_leads(
+            org_findings,
+            target=TARGET,
+            source_ids={"s1"},
+            caps=LeadCaps(organisation=0),
+        )
+        == []
+    )
+
+
+def _seed_review_lead(
+    storage: Storage,
+    lead_id: str = "led_review",
+    *,
+    status: str = LeadStatus.NEW.value,
+    value: str = "partner.org",
+    kind: str = "domain",
+    session_id: str = "ses_review",
+) -> LeadRow:
+    storage.add_session(
+        SessionRow(
+            id=session_id,
+            target_kind=TargetKind.PERSON.value,
+            target_value="Alice Example",
+            purpose="personal_audit",
+            relationship="self",
+            depth="standard",
+            sensitive_consent=False,
+            sensitive_scope=SensitiveScope.NONE.value,
+            jurisdiction="GDPR",
+            status="completed",
+        )
+    )
+    lead = LeadRow(
+        id=lead_id,
+        session_id=session_id,
+        source_id=None,
+        kind=kind,
+        value_normalized=value,
+        value_display=value,
+        status=status,
+    )
+    storage.add_lead(lead)
+    return lead
+
+
+def test_dismiss_and_restore_lead_lifecycle_with_audit(storage: Storage) -> None:
+    _seed_review_lead(storage)
+    first_time = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
+
+    dismissed = dismiss_lead(
+        storage, "led_review", reason="  wrong   person ", now=first_time
+    )
+    assert dismissed.status == LeadStatus.DISMISSED.value
+    assert dismissed.reason == "wrong person"
+    assert dismissed.reviewed_at is not None
+    events = storage.list_audit_events("ses_review")
+    assert events[-1].event == "lead_dismissed"
+    assert events[-1].details == {
+        "lead_id": "led_review",
+        "kind": "domain",
+        "from_status": "new",
+        "reason": "wrong person",
+    }
+    # The lead value is never copied into audit details.
+    assert "partner.org" not in str(events[-1].details)
+    event_count = len(events)
+
+    # Repeating the same dismissal is idempotent and writes no new audit event.
+    again = dismiss_lead(storage, "led_review")
+    assert again.status == LeadStatus.DISMISSED.value
+    assert again.reason == "wrong person"
+    assert len(storage.list_audit_events("ses_review")) == event_count
+
+    # A new reason updates the existing dismissal and is audited.
+    updated = dismiss_lead(storage, "led_review", reason="different person")
+    assert updated.reason == "different person"
+    assert len(storage.list_audit_events("ses_review")) == event_count + 1
+
+    restored = restore_lead(storage, "led_review", now=first_time)
+    assert restored.status == LeadStatus.NEW.value
+    assert restored.reason is None
+    assert restored.reviewed_at is not None
+    restore_event = storage.list_audit_events("ses_review")[-1]
+    assert restore_event.event == "lead_restored"
+    assert restore_event.details == {
+        "lead_id": "led_review",
+        "kind": "domain",
+        "previous_reason": "different person",
+    }
+    assert "partner.org" not in str(restore_event.details)
+
+    with pytest.raises(ValueError, match="Only dismissed leads"):
+        restore_lead(storage, "led_review")
+    with pytest.raises(ValueError, match="500 characters"):
+        dismiss_lead(storage, "led_review", reason="x" * 501)
+    assert storage.get_lead("led_review").status == LeadStatus.NEW.value  # type: ignore[union-attr]
+
+
+def test_used_leads_cannot_be_dismissed_and_missing_leads_fail(storage: Storage) -> None:
+    _seed_review_lead(storage, "led_used", status=LeadStatus.USED.value)
+    with pytest.raises(ValueError, match="already used"):
+        dismiss_lead(storage, "led_used", reason="too late")
+    with pytest.raises(ValueError, match="Only dismissed leads"):
+        restore_lead(storage, "led_used")
+    with pytest.raises(KeyError, match="Unknown lead"):
+        dismiss_lead(storage, "led_missing")
+    with pytest.raises(KeyError, match="Unknown lead"):
+        restore_lead(storage, "led_missing")

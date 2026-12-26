@@ -236,7 +236,7 @@ def test_migration_002_upgrades_v1_findings_table(tmp_path: Path) -> None:
             ).first()
     finally:
         database.close()
-    assert version == SCHEMA_VERSION == 4
+    assert version == SCHEMA_VERSION == 5
     assert identity_table is not None
     assert remediation_table is not None
     assert {
@@ -246,6 +246,42 @@ def test_migration_002_upgrades_v1_findings_table(tmp_path: Path) -> None:
         "claim_predicate",
         "claim_object",
     } <= columns
+
+
+def test_migration_005_adds_lead_review_columns(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "v4leads.sqlite3"
+    connection = sqlite3.connect(db_path)
+    connection.execute(
+        "CREATE TABLE leads ("
+        "id VARCHAR(32) PRIMARY KEY, session_id VARCHAR(32), source_id VARCHAR(32), "
+        "kind VARCHAR(32), value_normalized TEXT, value_display TEXT, "
+        "status VARCHAR(16), created_at DATETIME)"
+    )
+    connection.execute("PRAGMA user_version = 4")
+    connection.commit()
+    connection.close()
+
+    database = Database(db_path)
+    try:
+        with database.engine.connect() as sql:
+            columns = {
+                str(row[1]) for row in sql.exec_driver_sql("PRAGMA table_info(leads)")
+            }
+            version = int(sql.exec_driver_sql("PRAGMA user_version").scalar_one())
+    finally:
+        database.close()
+    assert version == SCHEMA_VERSION == 5
+    assert {"reason", "reviewed_at"} <= columns
+
+    # Reopening is idempotent.
+    reopened = Database(db_path)
+    try:
+        with reopened.engine.connect() as sql:
+            assert int(sql.exec_driver_sql("PRAGMA user_version").scalar_one()) == 5
+    finally:
+        reopened.close()
 
 
 def test_database_rejects_future_schema(tmp_path: Path) -> None:

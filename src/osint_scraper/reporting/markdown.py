@@ -182,12 +182,13 @@ def render_markdown(report: ReportData) -> str:
             "candidates, not confirmed identities; no automated contact is performed._"
         )
         lines.append("")
-        lines.append("| Lead ID | Kind | Status | Value | Source ID |")
-        lines.append("| --- | --- | --- | --- | --- |")
+        lines.append("| Lead ID | Kind | Status | Value | Source ID | Review reason |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
         for lead in report.leads:
             lines.append(
                 f"| {_cell(lead.id)} | {_cell(lead.kind)} | {_cell(lead.status)} | "
-                f"{_cell(lead.value_display)} | {_cell(lead.source_id)} |"
+                f"{_cell(lead.value_display)} | {_cell(lead.source_id)} | "
+                f"{_cell(lead.reason)} |"
             )
     else:
         lines.append("_No leads were discovered (lead expansion runs only when the depth preset allows it)._")

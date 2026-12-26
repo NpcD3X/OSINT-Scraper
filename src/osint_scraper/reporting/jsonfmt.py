@@ -87,8 +87,10 @@ def report_to_dict(report: ReportData) -> dict[str, Any]:
                 "value_normalized": lead.value_normalized,
                 "value_display": lead.value_display,
                 "status": lead.status,
+                "reason": lead.reason,
                 "redacted": lead.redacted,
                 "created_at": _iso(lead.created_at),
+                "reviewed_at": _iso(lead.reviewed_at),
             }
             for lead in report.leads
         ],

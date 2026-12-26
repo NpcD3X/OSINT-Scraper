@@ -122,11 +122,27 @@ def _migration_004(connection: Connection) -> None:
     )
 
 
+def _migration_005(connection: Connection) -> None:
+    """Add lead review columns (dismissal reason, reviewed timestamp) idempotently."""
+    columns = _existing_columns(connection, "leads")
+    if not columns:
+        # Synthetic/minimal databases used by migration tests may not have leads.
+        return
+    additions = {
+        "reason": "TEXT",
+        "reviewed_at": "DATETIME",
+    }
+    for name, ddl in additions.items():
+        if name not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE leads ADD COLUMN {name} {ddl}")
+
+
 MIGRATIONS: list[Callable[[Connection], None]] = [
     _migration_001,
     _migration_002,
     _migration_003,
     _migration_004,
+    _migration_005,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
