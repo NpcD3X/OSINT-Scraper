@@ -83,6 +83,16 @@ near_duplicate_min_chars = 200
 # max_expansion_rounds below.
 max_expansion_queries_per_round = 5
 
+[research.lead_caps]
+# Per-source lead-discovery caps (number of new leads stored per source per run).
+# Set any kind to 0 to stop discovering that kind; max_per_source caps all kinds combined.
+max_per_source = 20
+domain = 4
+handle = 4
+organisation = 4
+email = 3
+phone = 3
+
 [research.retry]
 max_attempts = 3
 base_delay_seconds = 1.0
@@ -171,6 +181,7 @@ Signal weights are summed and capped at 1.0; the score, level and signal details
 
 - `research.depth_presets.<quick|standard|deep>` control the per-run work budget. `max_queries` and `max_pages` cap work; `max_seconds` caps elapsed wall-clock time; `max_results_per_query` caps hits taken per search query; `max_expansion_rounds` bounds lead-expansion rounds after the initial round (QUICK 0, STANDARD 1, DEEP 3; set 0 to disable expansion for that preset).
 - `research.max_expansion_queries_per_round` (default 5, range 0–50): maximum unused (`new`) leads turned into expansion queries per round. Leads from the final allowed round are stored as `new` but not expanded; leftover `new` leads remain eligible in later rounds. Set 0 to disable lead discovery/expansion regardless of preset. Combined with `max_expansion_rounds`, the global query/page/time/cost budgets and query dedupe, this bounds expansion: each expansion query consumes `max_queries` and each hit consumes `max_pages`; if budget blocks a possible next round the status becomes `partial`. Expansion scheduling writes count-only `lead_expansion_round` audit events; summary/coverage fields `leads_discovered`, `leads_used`, `expansion_queries_run` and `expansion_rounds_run` report activity. Lead kinds: public `domain`, `handle`, `organisation`; `email`/`phone` only in full sensitive scope and redacted from default exports. See [ADR 0009](adr/0009-lead-expansion.md).
+- `research.lead_caps` sets how many leads are discovered from each source, per kind (`domain`, `handle`, `organisation`, `email`, `phone`) and in total (`max_per_source`). Defaults: domain 4, handle 4, organisation 4, email 3, phone 3, total 20 (the sum of the default per-kind maxima, so no kind starves the others). Ranges 0–50 per kind, 0–100 total; setting a kind or the total to 0 disables that discovery. Caps apply before leads are persisted; text-derived kinds are considered first (domains, then handles, email/phone in full scope), then claim-derived organisations, with the total cap spanning all kinds. Dismissed leads are skipped by expansion; unseen `new` leads can be dismissed/restored after a run with `sessions dismiss-lead` / `sessions restore-lead` (stored with `reason` and `reviewed_at`, audit events `lead_dismissed` / `lead_restored`). There is no in-run review pause and no command to resume expansion of reviewed leads yet.
 - `research.concurrency` (default `4`, range 1–32) bounds how many page-extraction/claim tasks run at once. Same-host requests are still serialized by the fetcher's per-host delay lock; different hosts can be fetched in parallel.
 - `research.search_fallback` is an ordered list of extra search provider names tried when the primary search provider fails (after its own retries, or immediately for non-retryable errors/circuit-open). Live search adapters are `tinysearch` and `tavily`; provider order lists TinySearch first, so when both keys are configured the default "first ready" primary is TinySearch (TinyFish's free plan has a much larger allowance than Tavily's ~1,000 credits, with some latency trade-off). For example `search_fallback = ["tavily"]` makes Tavily the fallback after TinySearch; pass `--search-provider tavily` to force Tavily primary. The CLI builds/closes enabled fallback providers and records the successful provider on each query.
 - `research.extraction_fallback_min_chars` (default 200, range 0–100000): when a TinyFish key is configured and `providers.tinyfetch` is enabled, the extraction router uses TinyFetch as a fallback only if the direct HTTP fetch was policy-allowed and returned unsupported/empty/thin text below this many characters. Blocked robots/SSRF/policy or HTTP-error primary results never fall back. Set very high to effectively disable the fallback without removing the key; set 0 to allow fallback for every policy-allowed direct page whose primary result was short (including empty).
